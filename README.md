@@ -1,0 +1,2 @@
+# shiji
+shijisama  agi god
