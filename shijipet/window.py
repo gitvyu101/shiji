@@ -28,7 +28,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
-from .config import SCALE_MAX, SCALE_MIN, load_settings, save_settings
+from .appearance import AppearancePanel, apply_win_frosted_backdrop
+from .config import OPACITY_MAX, OPACITY_MIN, SCALE_MAX, SCALE_MIN, load_settings, save_settings
 from .paths import ASSETS_DIR
 from .sprites import all_sprites
 
@@ -229,6 +230,12 @@ class PetWindow(QWidget):
         self.setWindowTitle("时寂")
         self.setWindowOpacity(float(self.settings["opacity"]))
         self._resize_pet()
+        self._appearance_panel = AppearancePanel(
+            self,
+            on_scale=self._set_scale,
+            on_opacity=self._set_opacity,
+        )
+        self._appearance_panel.sync_values(self.scale, float(self.settings["opacity"]))
         self._build_menu()
 
         self.tray = QSystemTrayIcon(self)
@@ -288,29 +295,7 @@ class PetWindow(QWidget):
             action.triggered.connect(lambda checked=False, selected=style: self._set_art_style(selected))
             self._art_actions[style] = action
 
-        size_menu = self.menu.addMenu("大小")
-        size_menu.setStyleSheet(MENU_STYLE)
-        group = QActionGroup(size_menu)
-        self._size_actions = {}
-        for label, factor in (("小", 0.8), ("中", 1.0), ("大", 1.3)):
-            action = size_menu.addAction(label)
-            action.setCheckable(True)
-            action.setChecked(abs(self.scale - factor) < 0.01)
-            action.triggered.connect(lambda checked=False, size=factor: self._set_scale(size))
-            group.addAction(action)
-            self._size_actions[factor] = action
-
-        opacity_menu = self.menu.addMenu("透明度")
-        opacity_menu.setStyleSheet(MENU_STYLE)
-        opacity_group = QActionGroup(opacity_menu)
-        self._opacity_actions = {}
-        for label, value in (("100%（不透明）", 1.0), ("85%（轻透）", 0.85), ("70%（伴读）", 0.7)):
-            action = opacity_menu.addAction(label)
-            action.setCheckable(True)
-            action.setChecked(abs(float(self.settings["opacity"]) - value) < 0.02)
-            action.triggered.connect(lambda checked=False, alpha=value: self._set_opacity(alpha))
-            opacity_group.addAction(action)
-            self._opacity_actions[value] = action
+        self._act_appearance = self.menu.addAction("大小与透明度…", self._open_appearance_panel)
 
         self._act_bubble = self.menu.addAction("点击显示台词")
         self._act_bubble.setCheckable(True)
@@ -337,6 +322,16 @@ class PetWindow(QWidget):
         self._sleep_action.setText("叫醒时寂" if self.current_state == "sleep" else "打个盹")
         self._hide_action.setEnabled(self.isVisible() and self.tray.isVisible())
         self._act_pass.setEnabled(self.tray.isVisible() or self.settings["click_through"])
+        scale_pct = round(self.scale * 100)
+        op_pct = round(float(self.settings["opacity"]) * 100)
+        self._act_appearance.setText(f"大小与透明度（{scale_pct}% · {op_pct}%）")
+        apply_win_frosted_backdrop(self.menu, acrylic=False)
+
+    def _open_appearance_panel(self) -> None:
+        if not self.isVisible():
+            self._wake_show()
+        self._appearance_panel.sync_values(self.scale, float(self.settings["opacity"]))
+        self._appearance_panel.popup_near(self)
 
     def _set_art_style(self, style: str) -> None:
         if self.settings["art_style"] == style:
@@ -358,13 +353,13 @@ class PetWindow(QWidget):
         self.update(self._animation_region())
         self._persist()
 
-    def _set_opacity(self, alpha: float) -> None:
-        clamped = round(max(0.4, min(1.0, float(alpha))), 2)
+    def _set_opacity(self, alpha: float, persist: bool = True) -> None:
+        clamped = round(max(OPACITY_MIN, min(OPACITY_MAX, float(alpha))), 2)
         self.settings["opacity"] = clamped
         self.setWindowOpacity(clamped)
-        for value, action in self._opacity_actions.items():
-            action.setChecked(abs(clamped - value) < 0.02)
-        self._persist()
+        self._appearance_panel.sync_values(self.scale, clamped)
+        if persist:
+            self._persist()
 
     def _set_click_bubble(self, enabled: bool) -> None:
         self.settings["click_action"] = "bubble" if enabled else "happy"
@@ -454,9 +449,11 @@ class PetWindow(QWidget):
         self._shadow_pixmap = None
         self._shadow_cache_key = None
 
-    def _set_scale(self, factor: float) -> None:
+    def _set_scale(self, factor: float, persist: bool = True) -> None:
         factor = round(max(SCALE_MIN, min(SCALE_MAX, float(factor))), 2)
         if abs(self.scale - factor) < 0.005:
+            if persist:
+                self._persist()
             return
         center = self.x() + self.width() // 2
         bottom = self.y() + self.height()
@@ -464,12 +461,12 @@ class PetWindow(QWidget):
         self._resize_pet()
         self.move(center - self.width() // 2, bottom - self.height())
         self._clamp_to_screen()
-        for preset, action in self._size_actions.items():
-            action.setChecked(abs(self.scale - preset) < 0.02)
+        self._appearance_panel.sync_values(self.scale, float(self.settings["opacity"]))
         if self._bubble_text:
             self._render_bubble()
         self._last_activity_ms = self._clock.elapsed()
-        self._persist()
+        if persist:
+            self._persist()
         self.update()
 
     def showEvent(self, event) -> None:
@@ -486,12 +483,14 @@ class PetWindow(QWidget):
         self._blink = False
         self._reset_drag()
         self._clear_bubble()
+        self._appearance_panel.hide()
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:
         self._anim.stop()
         self._bubble_timer.stop()
         self._reaction_timer.stop()
+        self._appearance_panel.hide()
         self._disconnect_screen_signals()
         super().closeEvent(event)
 
