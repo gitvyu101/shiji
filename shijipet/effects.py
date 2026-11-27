@@ -95,6 +95,7 @@ class TimeSandSystem:
         scale: float,
         cursor_local: QPointF | None,
         is_dragged: bool,
+        focus_mode: bool = False,
     ) -> None:
         repel_r = 42.0 * scale
         repel_r_sq = repel_r * repel_r
@@ -108,6 +109,9 @@ class TimeSandSystem:
             if is_dragged:
                 # 拎起时轻微逆流上浮
                 self._vy[i] -= 28.0 * dt_sec
+            elif focus_mode:
+                # 专注沙漏态：细沙轻缓下沉沉淀
+                self._vy[i] += 14.0 * dt_sec
 
             if cursor_local is not None and not is_dragged:
                 progress = ((now + phase * 1000.0) % period) / period

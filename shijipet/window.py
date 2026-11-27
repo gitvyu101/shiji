@@ -1,4 +1,4 @@
-"""时寂桌面窗口、高刷物理引擎、交互微特效、报刻/久坐关照与时间沙漏（v0.5）。"""
+"""时寂桌面窗口、高刷物理引擎、多姿态状态机、交互微特效、报刻/久坐关照与时间沙漏（v0.6）。"""
 from __future__ import annotations
 
 from collections import deque
@@ -19,6 +19,7 @@ from PySide6.QtGui import (
     QFontMetrics,
     QGuiApplication,
     QIcon,
+    QImage,
     QPainter,
     QPainterPath,
     QPen,
@@ -40,19 +41,29 @@ from .effects import (
     solar_shadow_profile,
 )
 from .paths import ASSETS_DIR
-from .sprites import all_sprites
+from .sprites import all_sprites, load_optional_sprite
 
 DRAG_THRESHOLD = 8
 BLINK_DURATION_MS = 145
 REACTION_MS = 1280
 LANDING_MS = 420
 SWITCH_POP_MS = 220
+POSE_FADE_MS = 125
+YAWN_MS = 780
+STRETCH_MS = 650
 WAKE_GLOW_MS = 460
 CHIME_RIPPLE_MS = 1150
 EAR_TWITCH_MS = 420
 BUBBLE_DURATION_MS = 3500
 BUBBLE_FADE_IN_MS = 150
 BUBBLE_FADE_OUT_MS = 260
+
+_POSE_FALLBACK = {
+    "blush": "happy",
+    "focus": "idle",
+    "yawn": "sleep",
+    "stretch": "happy",
+}
 
 DEEP_IDLE_AFTER_MS = 12000
 GAZE_SAMPLE_MS = 260
@@ -197,6 +208,8 @@ class PetWindow(QWidget):
         self._sprite_cache_key: tuple[int, int, float] | None = None
         self._shadow_pixmap: QPixmap | None = None
         self._shadow_cache_key: tuple[int, float, str] | None = None
+        self._fade_buffer: QImage | None = None
+        self._missing_poses: set[tuple[str, str]] = set()
 
         # 程序化微特效系统（固定槽位，零 Qt 对象）
         self._sand = TimeSandSystem()
@@ -214,13 +227,18 @@ class PetWindow(QWidget):
         self._last_drag_x = 0
         self._last_tick_ms = 0
 
-        # 动作时间锚点
+        # 动作时间锚点与 125ms 姿态交叉淡化状态（纯数值，零 Qt 对象）
         self._reaction_start = -REACTION_MS
         self._reaction_is_pat = False
         self._landing_start = -LANDING_MS
         self._wake_start = -WAKE_GLOW_MS
+        self._yawn_start = -YAWN_MS
+        self._stretch_start = -STRETCH_MS
         self._chime_start = -CHIME_RIPPLE_MS
         self._switch_start = -SWITCH_POP_MS
+        self._last_pose: str | None = None
+        self._prev_pose: str | None = None
+        self._fade_start = -POSE_FADE_MS
         self._last_activity_ms = 0
         self._last_pat_ms = -PAT_COOLDOWN_MS
         self._last_drop_line_ms = -DROP_LINE_COOLDOWN_MS
@@ -474,10 +492,15 @@ class PetWindow(QWidget):
         self._sprite_cache_key = None
         self._shadow_pixmap = None
         self._shadow_cache_key = None
+        self._fade_buffer = None
+        self._missing_poses.clear()
         self.settings["art_style"] = style
         self._art_actions[style].setChecked(True)
         self._blink = False
         self._blink_until = 0
+        self._last_pose = None
+        self._prev_pose = None
+        self._fade_start = -POSE_FADE_MS
         self._next_blink = self._new_blink_time(now)
         self._switch_start = now if not self.settings["reduce_motion"] else -SWITCH_POP_MS
         self._last_activity_ms = now
@@ -531,8 +554,10 @@ class PetWindow(QWidget):
         self._focus_start_ms = 0
         self._focus_end_ms = 0
         self._focus_total_min = 0
+        self._last_activity_ms = self._clock.elapsed()
         self._sync_appearance_panel()
         self._sync_housekeeping()
+        self._sync_animation()
         self._update_tray_tooltip()
         self.update(self._animation_region())
 
@@ -576,6 +601,12 @@ class PetWindow(QWidget):
         self._gaze_x = self._gaze_target_x = 0.0
         self._twitch_start = -EAR_TWITCH_MS
         self._switch_start = -SWITCH_POP_MS
+        self._yawn_start = -YAWN_MS
+        self._stretch_start = -STRETCH_MS
+        self._last_pose = None
+        self._prev_pose = None
+        self._fade_start = -POSE_FADE_MS
+        self._fade_buffer = None
         self._chime_start = -CHIME_RIPPLE_MS
         self._sand.reset()
         self._rain.reset(now)
@@ -643,6 +674,7 @@ class PetWindow(QWidget):
         self._sprite_cache_key = None
         self._shadow_pixmap = None
         self._shadow_cache_key = None
+        self._fade_buffer = None
 
     def _set_scale(self, factor: float, persist: bool = True) -> None:
         factor = round(max(SCALE_MIN, min(SCALE_MAX, float(factor))), 2)
@@ -689,6 +721,8 @@ class PetWindow(QWidget):
                 self._update_tray_tooltip()
                 self._wake_show()
                 self._chime_start = now
+                if not self.settings["reduce_motion"]:
+                    self._stretch_start = now
                 self._happy(is_pat=False)
                 self._show_bubble("这一段专注的时光收束了。歇一口气，喝口水吧。")
                 self._sync_housekeeping()
@@ -757,6 +791,10 @@ class PetWindow(QWidget):
         self._hovered = False
         self._cursor_local = None
         self._reset_drag()
+        self._last_pose = None
+        self._prev_pose = None
+        self._fade_start = -POSE_FADE_MS
+        self._fade_buffer = None
         self._clear_bubble()
         if self._appearance_panel is not None:
             self._appearance_panel.hide()
@@ -827,6 +865,12 @@ class PetWindow(QWidget):
         if self._dragged or self.current_state == "happy":
             return True
         if _in_span(now, self._wake_start, WAKE_GLOW_MS):
+            return True
+        if _in_span(now, self._yawn_start, YAWN_MS):
+            return True
+        if _in_span(now, self._stretch_start, STRETCH_MS):
+            return True
+        if _in_span(now, self._fade_start, POSE_FADE_MS):
             return True
         if _in_span(now, self._chime_start, CHIME_RIPPLE_MS):
             return True
@@ -940,7 +984,7 @@ class PetWindow(QWidget):
                 self._drag_angle = 0.0
                 self._drag_angle_vel = 0.0
 
-        # 可交互「时之沙」粒子步进
+        # 可交互「时之沙」粒子步进（专注态下切换为温和下沉流向）
         if self.current_state == "idle" or self._dragged:
             self._sand.step(
                 dt_sec=dt_sec,
@@ -949,8 +993,10 @@ class PetWindow(QWidget):
                 scale=self.scale,
                 cursor_local=self._cursor_local if self._hovered else None,
                 is_dragged=self._dragged,
+                focus_mode=(self._focus_end_ms > 0),
             )
 
+        self._update_pose_fade(now, not self.settings["reduce_motion"])
         self._sync_animation()
         region = self._animation_region()
         if self._is_bubble_fading(now):
@@ -1170,11 +1216,16 @@ class PetWindow(QWidget):
             self._sleep()
 
     def _sleep(self) -> None:
+        was_awake = self.current_state != "sleep"
+        now = self._clock.elapsed()
         self._reaction_timer.stop()
         self._blink = False
         self._clear_bubble()
         self.current_state = "sleep"
+        self._yawn_start = now if (was_awake and not self.settings["reduce_motion"]) else -YAWN_MS
+        self._stretch_start = -STRETCH_MS
         self._gaze_target_x = 0.0
+        self._last_activity_ms = now
         self._sync_animation()
         self._persist()
         self.update(self._animation_region())
@@ -1184,7 +1235,9 @@ class PetWindow(QWidget):
         now = self._clock.elapsed()
         self._reaction_timer.stop()
         self.current_state = "idle"
+        self._yawn_start = -YAWN_MS
         self._wake_start = now if was_sleeping else -WAKE_GLOW_MS
+        self._stretch_start = now if (was_sleeping and not self.settings["reduce_motion"]) else -STRETCH_MS
         self._next_blink = self._new_blink_time(now)
         self._last_activity_ms = now
         self._blink = False
@@ -1344,14 +1397,90 @@ class PetWindow(QWidget):
             painter.restore()
         painter.end()
 
+    def _resolve_sprite_key(self, pose: str) -> str:
+        """解析实际可渲染的姿态键：扩展姿态按需惰性解码，缺帧/损坏按 (art_style, pose) 缓存失败并优雅回退核心姿态。"""
+        if pose in self.sprites:
+            return pose
+        style = self.settings["art_style"]
+        cache_key = (style, pose)
+        if cache_key not in self._missing_poses:
+            loaded = load_optional_sprite(style, pose)
+            if loaded is not None:
+                self.sprites[pose] = loaded
+                return pose
+            self._missing_poses.add(cache_key)
+        fallback = _POSE_FALLBACK.get(pose, "idle")
+        return fallback if fallback in self.sprites else "idle"
+
+    def _resolve_pose(self, now: int, moving: bool) -> str:
+        """单一动作状态机：按优先级（拖拽 > 眨眼 > 摸头脸红/开心/伸懒腰 > 睡前哈欠/打盹 > 专注 > 待机）确定当前姿态。"""
+        if self._dragged:
+            return self._resolve_sprite_key("drag")
+        if self._blink and "blink" in self.sprites:
+            return "blink"
+        if self.current_state == "happy":
+            if self._reaction_is_pat:
+                return self._resolve_sprite_key("blush")
+            if moving and _in_span(now, self._stretch_start, STRETCH_MS):
+                return self._resolve_sprite_key("stretch")
+            return "happy"
+        if self.current_state == "sleep":
+            if moving and _in_span(now, self._yawn_start, YAWN_MS):
+                return self._resolve_sprite_key("yawn")
+            return "sleep"
+        if moving and _in_span(now, self._stretch_start, STRETCH_MS):
+            return self._resolve_sprite_key("stretch")
+        if self._focus_end_ms > 0:
+            return self._resolve_sprite_key("focus")
+        return "idle"
+
+    def _update_pose_fade(self, now: int, moving: bool) -> str:
+        """更新当前姿态与 125ms 交叉淡化锚点（眨眼与拖拽进出保持即时切换不拖影）。"""
+        pose = self._resolve_pose(now, moving)
+        if self._last_pose is None:
+            self._last_pose = pose
+            self._prev_pose = None
+            self._fade_start = -POSE_FADE_MS
+            return pose
+        if pose != self._last_pose:
+            if (
+                moving
+                and not self._dragged
+                and pose not in ("blink", "drag")
+                and self._last_pose not in ("blink", "drag")
+                and self._last_pose in self.sprites
+            ):
+                self._prev_pose = self._last_pose
+                self._fade_start = now
+            else:
+                self._prev_pose = None
+                self._fade_start = -POSE_FADE_MS
+            self._last_pose = pose
+        elif self._prev_pose is not None and not _in_span(now, self._fade_start, POSE_FADE_MS):
+            self._prev_pose = None
+        return pose
+
+    def _blended_fade_image(self, prev_sprite: QPixmap, curr_sprite: QPixmap, alpha: float) -> QImage:
+        """在复用预乘透明缓冲中用 Source+opacity 精确线性插值两帧，保证重叠实心区域 100% 不透出桌面。"""
+        size = curr_sprite.size()
+        if self._fade_buffer is None or self._fade_buffer.size() != size:
+            self._fade_buffer = QImage(size, QImage.Format_ARGB32_Premultiplied)
+        self._fade_buffer.fill(0)
+        dst = QRectF(0.0, 0.0, float(size.width()), float(size.height()))
+        buf_painter = QPainter(self._fade_buffer)
+        buf_painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        buf_painter.setCompositionMode(QPainter.CompositionMode_Source)
+        buf_painter.setOpacity(1.0)
+        buf_painter.drawPixmap(dst, prev_sprite, QRectF(prev_sprite.rect()))
+        buf_painter.setOpacity(alpha)
+        buf_painter.drawPixmap(dst, curr_sprite, QRectF(curr_sprite.rect()))
+        buf_painter.end()
+        return self._fade_buffer
+
     def _draw_character(self, painter: QPainter, now: int) -> None:
         moving = not self.settings["reduce_motion"]
         state = self.current_state
-        pose = state
-        if self._dragged:
-            pose = "drag"
-        elif self._blink and "blink" in self.sprites:
-            pose = "blink"
+        pose = self._update_pose_fade(now, moving)
 
         target = self._character_target_rect()
         sprite = self._sprite_at_size(pose, target)
@@ -1389,13 +1518,21 @@ class PetWindow(QWidget):
             )
             painter.restore()
 
-        # 3. 主立绘位图（关闭矢量抗锯齿以减轻合成负载）
+        # 3. 主立绘位图（支持 125ms 柔和交叉淡化，关闭矢量抗锯齿以减轻合成负载）
         pivot = QPointF(target.center().x() + 0.5, target.bottom() + 0.5)
+        dst_rect = QRectF(target).translated(-pivot)
         painter.save()
         painter.translate(pivot + QPointF(dx * self.scale, dy * self.scale))
         painter.rotate(angle)
         painter.scale(1.0 - stretch * 0.58, 1.0 + stretch)
-        painter.drawPixmap(QRectF(target).translated(-pivot), sprite, QRectF(sprite.rect()))
+        if moving and self._prev_pose is not None and self._prev_pose in self.sprites and _in_span(now, self._fade_start, POSE_FADE_MS):
+            t = (now - self._fade_start) / POSE_FADE_MS
+            alpha = 1.0 - (1.0 - t) ** 2
+            prev_sprite = self._sprite_at_size(self._prev_pose, target)
+            blended = self._blended_fade_image(prev_sprite, sprite, alpha)
+            painter.drawImage(dst_rect, blended, QRectF(blended.rect()))
+        else:
+            painter.drawPixmap(dst_rect, sprite, QRectF(sprite.rect()))
         painter.restore()
 
         # 3.5 专注悬停前景倒计时胶囊（清晰浮于前景）
@@ -1468,8 +1605,11 @@ class PetWindow(QWidget):
             phase = math.tau * now / cycle_ms
             return 0.0, 0.0, 0.25 * math.sin(phase * 0.5), 0.019 * amp * math.sin(phase) + switch_stretch
 
-        # 待机：昼夜呼吸节律 + 错相微摆 + 偶发抖耳 + 低频看向光标
+        # 待机 / 专注伴学：昼夜呼吸节律（专注时更沉静柔和）+ 错相微摆 + 偶发抖耳 + 低频看向光标
         cycle_ms, amp = circadian_breath_params(self._current_hour, is_sleep=False)
+        if self._focus_end_ms > 0:
+            cycle_ms = max(cycle_ms, 4800.0)
+            amp *= 0.76
         phase = math.tau * now / cycle_ms
         secondary = 0.42 * amp * math.sin(math.tau * now / 2300.0 + 0.8)
         twitch = 0.0

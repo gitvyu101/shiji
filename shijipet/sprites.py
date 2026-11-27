@@ -20,7 +20,7 @@ from PySide6.QtGui import (
     QPixmap,
 )
 
-from .paths import ART_STYLES, SPRITE_FILES
+from .paths import ART_STYLES, OPTIONAL_ART_STYLES, SPRITE_FILES
 
 CANVAS = 256
 
@@ -271,3 +271,15 @@ def all_sprites(style: str = "chibi") -> dict[str, QPixmap]:
     if "drag" not in sprites:
         sprites["drag"] = sprites["idle"]
     return sprites
+
+
+def load_optional_sprite(style: str, pose: str) -> QPixmap | None:
+    """按需惰性解码扩展姿态，仅在首次触发时加载，保持启动常驻内存极低。"""
+    path = OPTIONAL_ART_STYLES.get(style, {}).get(pose)
+    if not path or not os.path.exists(path):
+        return None
+    image = QImage(path)
+    if image.isNull():
+        return None
+    pixmap = QPixmap.fromImage(image)
+    return None if pixmap.isNull() else pixmap

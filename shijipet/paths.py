@@ -29,10 +29,16 @@ QA_DIR = os.path.join(PROJECT_ROOT, "qa")
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "ShijiPet")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "settings.json")
 
-# 两套立绘各自使用统一画布和脚底基线。
+# 两套立绘各自使用统一画布和脚底基线（启动期常驻核心姿态）。
 CHIBI_SPRITE_FILES = {
     state: os.path.join(ASSETS_DIR, f"chibi_{state}.png")
     for state in ("idle", "happy", "sleep", "drag", "blink")
+}
+
+# v0.6 扩展动作姿态（首次触发时惰性解码，不增加开机常驻内存）。
+CHIBI_OPTIONAL_SPRITE_FILES = {
+    state: os.path.join(ASSETS_DIR, f"chibi_{state}.png")
+    for state in ("blush", "focus", "yawn", "stretch")
 }
 
 SPRITE_FILES = {
@@ -40,6 +46,7 @@ SPRITE_FILES = {
     for state in ("idle", "happy", "sleep", "blink")
 }
 ART_STYLES = {"chibi": CHIBI_SPRITE_FILES, "original": SPRITE_FILES}
+OPTIONAL_ART_STYLES = {"chibi": CHIBI_OPTIONAL_SPRITE_FILES, "original": {}}
 
 APP_NAME = "ShijiPet"
 ORG_NAME = "ShijiPet"

@@ -22,7 +22,7 @@ python main.py
 python build_exe.py
 ```
 
-程序输出在 `dist/v0.5/ShijiPet.exe`。`ShijiPet.spec` 选择应用所需的 Qt Windows 平台、样式、运行时库和角色素材。
+程序输出在 `dist/v0.6/ShijiPet.exe`。`ShijiPet.spec` 选择应用所需的 Qt Windows 平台、样式、运行时库和角色素材。
 
 ### 资源
 
@@ -33,6 +33,10 @@ python build_exe.py
 | `assets/chibi_happy.png` | 挥手打招呼 |
 | `assets/chibi_sleep.png` | 坐着打盹 |
 | `assets/chibi_drag.png` | 被拿起 |
+| `assets/chibi_blush.png` | 摸头脸红（按需惰性加载） |
+| `assets/chibi_focus.png` | 专注伴学（按需惰性加载） |
+| `assets/chibi_yawn.png` | 睡前哈欠（按需惰性加载） |
+| `assets/chibi_stretch.png` | 醒后伸懒腰（按需惰性加载） |
 | `assets/chibi_icon.png`、`assets/shijipet.ico` | 系统托盘头像和 EXE 图标 |
 
 两套立绘都使用透明 PNG。右键「立绘」可切换，程序会记住上次选择，并在内存中只保留当前立绘的动作素材。窗口只保留当前显示尺寸的一套缩放缓存。待机以较低频率刷新，挥手、拿起和落地时提高刷新率。隐藏和减少动态会暂停刷新计时器。
