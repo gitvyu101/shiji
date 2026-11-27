@@ -13,6 +13,8 @@ DEFAULTS = {
     "reduce_motion": False,
     "art_style": "chibi",
     "scale": 1.0,
+    "opacity": 1.0,
+    "click_through": False,
     "pos": None,  # [x, y] 窗口左上角，None 表示首次启动靠右下角
     "state": "idle",  # idle / happy / sleep
     "click_action": "bubble",  # bubble / happy
@@ -21,6 +23,7 @@ DEFAULTS = {
 VALID_STATES = {"idle", "happy", "sleep"}
 VALID_CLICK = {"bubble", "happy"}
 SCALE_MIN, SCALE_MAX = 0.5, 2.0
+OPACITY_MIN, OPACITY_MAX = 0.4, 1.0
 
 
 def _is_finite_number(v) -> bool:
@@ -39,11 +42,13 @@ def _sanitize(data: dict) -> dict:
     """校验并修正非法值，保证启动不崩溃（含 list/dict/NaN/inf 等异常输入）。"""
     out = dict(DEFAULTS)
 
-    # always_on_top
+    # 布尔开关
     if isinstance(data.get("always_on_top"), bool):
         out["always_on_top"] = data["always_on_top"]
     if isinstance(data.get("reduce_motion"), bool):
         out["reduce_motion"] = data["reduce_motion"]
+    if isinstance(data.get("click_through"), bool):
+        out["click_through"] = data["click_through"]
     style = data.get("art_style")
     if isinstance(style, str) and style in ART_STYLES:
         out["art_style"] = style
@@ -57,7 +62,17 @@ def _sanitize(data: dict) -> dict:
             scale = 1.0
     except (TypeError, ValueError, OverflowError):
         scale = 1.0
-    out["scale"] = scale
+    out["scale"] = round(scale, 2)
+
+    # opacity
+    try:
+        op_val = data.get("opacity", 1.0)
+        opacity = 1.0 if isinstance(op_val, bool) else float(op_val)
+        if not (math.isfinite(opacity) and OPACITY_MIN <= opacity <= OPACITY_MAX):
+            opacity = 1.0
+    except (TypeError, ValueError, OverflowError):
+        opacity = 1.0
+    out["opacity"] = round(opacity, 2)
 
     # pos: 必须为 [有限数值, 有限数值]，且排除 bool/NaN/inf
     pos = data.get("pos")

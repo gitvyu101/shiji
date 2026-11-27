@@ -22,7 +22,7 @@ python main.py
 python build_exe.py
 ```
 
-程序输出在 `dist/v0.3/ShijiPet.exe`。`ShijiPet.spec` 选择应用所需的 Qt Windows 平台、样式、运行时库和角色素材。
+程序输出在 `dist/v0.4/ShijiPet.exe`。`ShijiPet.spec` 选择应用所需的 Qt Windows 平台、样式、运行时库和角色素材。
 
 ### 资源
 
