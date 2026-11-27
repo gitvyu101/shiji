@@ -15,6 +15,10 @@ DEFAULTS = {
     "scale": 1.0,
     "opacity": 1.0,
     "click_through": False,
+    "fps_mode": "high",  # eco / balanced / high
+    "hourly_chime": True,
+    "sedentary_remind": True,
+    "night_auto_sleep": True,
     "pos": None,  # [x, y] 窗口左上角，None 表示首次启动靠右下角
     "state": "idle",  # idle / happy / sleep
     "click_action": "bubble",  # bubble / happy
@@ -22,6 +26,7 @@ DEFAULTS = {
 
 VALID_STATES = {"idle", "happy", "sleep"}
 VALID_CLICK = {"bubble", "happy"}
+VALID_FPS_MODES = {"eco", "balanced", "high"}
 SCALE_MIN, SCALE_MAX = 0.5, 2.0
 OPACITY_MIN, OPACITY_MAX = 0.4, 1.0
 
@@ -42,16 +47,24 @@ def _sanitize(data: dict) -> dict:
     """校验并修正非法值，保证启动不崩溃（含 list/dict/NaN/inf 等异常输入）。"""
     out = dict(DEFAULTS)
 
-    # 布尔开关
-    if isinstance(data.get("always_on_top"), bool):
-        out["always_on_top"] = data["always_on_top"]
-    if isinstance(data.get("reduce_motion"), bool):
-        out["reduce_motion"] = data["reduce_motion"]
-    if isinstance(data.get("click_through"), bool):
-        out["click_through"] = data["click_through"]
+    for key in (
+        "always_on_top",
+        "reduce_motion",
+        "click_through",
+        "hourly_chime",
+        "sedentary_remind",
+        "night_auto_sleep",
+    ):
+        if isinstance(data.get(key), bool):
+            out[key] = data[key]
+
     style = data.get("art_style")
     if isinstance(style, str) and style in ART_STYLES:
         out["art_style"] = style
+
+    fps_mode = data.get("fps_mode")
+    if isinstance(fps_mode, str) and fps_mode in VALID_FPS_MODES:
+        out["fps_mode"] = fps_mode
 
     # scale
     try:

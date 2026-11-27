@@ -1,8 +1,9 @@
-"""时寂桌面窗口、物理动作、微特效与菜单（v0.4）。"""
+"""时寂桌面窗口、高刷物理引擎、交互微特效、报刻/久坐关照与时间沙漏（v0.5）。"""
 from __future__ import annotations
 
 from collections import deque
 import ctypes
+from ctypes import wintypes
 import datetime as dt
 import math
 from pathlib import Path
@@ -12,7 +13,6 @@ import sys
 from PySide6.QtCore import QElapsedTimer, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QActionGroup,
-    QBrush,
     QColor,
     QCursor,
     QFont,
@@ -24,38 +24,43 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QPolygonF,
-    QRadialGradient,
 )
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
 from .appearance import AppearancePanel, apply_win_frosted_backdrop
 from .config import OPACITY_MAX, OPACITY_MIN, SCALE_MAX, SCALE_MIN, load_settings, save_settings
+from .effects import (
+    TimeRainSystem,
+    TimeSandSystem,
+    build_shadow_pixmap,
+    circadian_breath_params,
+    draw_focus_arc,
+    draw_focus_pill,
+    draw_watch_ripple,
+    solar_shadow_profile,
+)
 from .paths import ASSETS_DIR
 from .sprites import all_sprites
 
 DRAG_THRESHOLD = 8
-BREATH_CYCLE_MS = 3800
-SLEEP_BREATH_CYCLE_MS = 4800
 BLINK_DURATION_MS = 145
 REACTION_MS = 1280
 LANDING_MS = 420
 SWITCH_POP_MS = 220
-WAKE_GLOW_MS = 440
+WAKE_GLOW_MS = 460
+CHIME_RIPPLE_MS = 1150
 EAR_TWITCH_MS = 420
-BUBBLE_DURATION_MS = 3300
-BUBBLE_FADE_IN_MS = 160
+BUBBLE_DURATION_MS = 3500
+BUBBLE_FADE_IN_MS = 150
 BUBBLE_FADE_OUT_MS = 260
 
-# 自适应帧率：主动交互丝滑，平稳待机自动降频保低占用
-ACTIVE_FRAME_MS = 18
-IDLE_FRAME_MS = 44
-DEEP_IDLE_FRAME_MS = 86
 DEEP_IDLE_AFTER_MS = 12000
-SLEEP_FRAME_MS = 84
-
-GAZE_SAMPLE_MS = 320
+GAZE_SAMPLE_MS = 260
 PAT_COOLDOWN_MS = 4200
 DROP_LINE_COOLDOWN_MS = 15000
+SEDENTARY_LIMIT_SEC = 50 * 60
+SEDENTARY_BREAK_SEC = 180
+NIGHT_AUTO_SLEEP_MS = 15 * 60 * 1000
 
 # 保留 LINES 常量名兼容外部引用
 LINES = (
@@ -112,13 +117,9 @@ LINES_DROP = (
     "嗯，落在这个角落刚刚好。",
 )
 
-# 预分配常量表（零运行时分配）：待机「时之沙」碎光 (x_ratio, y_ratio, phase, period_ms, radius, hex_color)
-_TIME_SAND_SPECS = (
-    (0.14, 0.72, 0.2, 5400, 1.8, "#d8cef0"),
-    (0.86, 0.66, 1.7, 6100, 1.6, "#ebd7a7"),
-    (0.20, 0.45, 3.1, 4900, 1.4, "#eef0f8"),
-    (0.84, 0.36, 4.4, 5700, 1.7, "#cbb5fb"),
-    (0.52, 0.22, 2.5, 6500, 1.3, "#f4cedc"),
+LINES_SEDENTARY = (
+    "你已经连续忙了快一小时……站起来看看远处，让眼睛歇一会儿吧。",
+    "时间偷偷溜过五十分钟了。起身活动一下肩膀吧，我帮你守着屏幕。",
 )
 
 # 预分配点击星光 (x_ratio, y_ratio, delay_ms, color, is_heart)
@@ -149,6 +150,41 @@ QMenu::separator { height: 1px; background: #494359; margin: 4px 7px; }
 """
 
 
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def _system_idle_seconds() -> float:
+    """纯离线查询 Windows 上次键鼠输入距今秒数。"""
+    if sys.platform != "win32":
+        return 0.0
+    try:
+        user32 = ctypes.WinDLL("user32")
+        kernel32 = ctypes.WinDLL("kernel32")
+        info = _LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if not user32.GetLastInputInfo(ctypes.byref(info)):
+            return 0.0
+        tick = kernel32.GetTickCount()
+        elapsed_ms = (tick - info.dwTime) & 0xFFFFFFFF
+        return elapsed_ms / 1000.0
+    except Exception:
+        return 0.0
+
+
+def _format_chime_line(hour: int) -> str:
+    label = f"{hour:02d}:00"
+    if 6 <= hour < 11:
+        return f"{label} 了。晨光往前走了一格，不急，慢慢来。"
+    if 11 <= hour < 14:
+        return f"{label} 了。午间记得好好吃饭，别让怀表替你饿着。"
+    if 14 <= hour < 18:
+        return f"{label} 了。下午的时间走得轻，顺便喝口水吧。"
+    if 18 <= hour < 22:
+        return f"{label} 了。这一小时已经收进时光里，辛苦了。"
+    return f"{label} 了。夜色沉下来了……记得早些休息。"
+
+
 class PetWindow(QWidget):
     def __init__(self, wake_message_id: int | None = None) -> None:
         super().__init__()
@@ -160,12 +196,18 @@ class PetWindow(QWidget):
         self._scaled_sprites: dict[str, QPixmap] = {}
         self._sprite_cache_key: tuple[int, int, float] | None = None
         self._shadow_pixmap: QPixmap | None = None
-        self._shadow_cache_key: tuple[int, float] | None = None
+        self._shadow_cache_key: tuple[int, float, str] | None = None
+
+        # 程序化微特效系统（固定槽位，零 Qt 对象）
+        self._sand = TimeSandSystem()
+        self._rain = TimeRainSystem()
 
         # 拖拽与二阶阻尼弹簧物理状态（纯浮点，零 Qt 对象）
         self._drag_offset: QPoint | None = None
         self._drag_start: QPoint | None = None
         self._dragged = False
+        self._hovered = False
+        self._cursor_local: QPointF | None = None
         self._drag_angle = 0.0
         self._drag_angle_vel = 0.0
         self._drag_target_angle = 0.0
@@ -177,10 +219,21 @@ class PetWindow(QWidget):
         self._reaction_is_pat = False
         self._landing_start = -LANDING_MS
         self._wake_start = -WAKE_GLOW_MS
+        self._chime_start = -CHIME_RIPPLE_MS
         self._switch_start = -SWITCH_POP_MS
         self._last_activity_ms = 0
         self._last_pat_ms = -PAT_COOLDOWN_MS
         self._last_drop_line_ms = -DROP_LINE_COOLDOWN_MS
+
+        # 昼夜节律、报刻、久坐与时间沙漏状态
+        now_dt = dt.datetime.now()
+        self._current_hour = now_dt.hour
+        self._last_chime_hour = now_dt.hour
+        self._sedentary_poll_count = 0
+        self._active_streak_sec = 0
+        self._focus_start_ms = 0
+        self._focus_end_ms = 0
+        self._focus_total_min = 0
 
         # 待机生命感：眨眼、低频目光趋近、偶发抖耳
         self._blink = False
@@ -204,18 +257,26 @@ class PetWindow(QWidget):
         self._bubble_shown_at = -BUBBLE_DURATION_MS
         self._recent_lines: deque[str] = deque(maxlen=4)
         self._bubble_font = QFont("Microsoft YaHei UI", 10)
-        self._sleep_font = QFont("Segoe UI", 10, QFont.Weight.DemiBold)
+        self._sleep_font = QFont("Microsoft YaHei UI", 10, QFont.Weight.DemiBold)
+        self._focus_font = QFont("Microsoft YaHei UI", 8, QFont.Weight.DemiBold)
+        self._appearance_panel: AppearancePanel | None = None
 
         self._clock = QElapsedTimer()
         self._clock.start()
         self._next_blink = self._new_blink_time(0)
         self._next_twitch = self._new_twitch_time(0)
+
+        # 固定 4 个计时器（构造期一次性创建，全生命周期零增减）
         self._anim = QTimer(self)
         self._anim.timeout.connect(self._tick)
         self._bubble_timer = QTimer(self, singleShot=True)
         self._bubble_timer.timeout.connect(self._clear_bubble)
         self._reaction_timer = QTimer(self, singleShot=True)
         self._reaction_timer.timeout.connect(self._finish_reaction)
+        self._housekeeping = QTimer(self)
+        self._housekeeping.setTimerType(Qt.TimerType.CoarseTimer)
+        self._housekeeping.setInterval(1000)
+        self._housekeeping.timeout.connect(self._housekeeping_tick)
 
         self._build_ui()
         self._connect_screen_signals()
@@ -230,12 +291,6 @@ class PetWindow(QWidget):
         self.setWindowTitle("时寂")
         self.setWindowOpacity(float(self.settings["opacity"]))
         self._resize_pet()
-        self._appearance_panel = AppearancePanel(
-            self,
-            on_scale=self._set_scale,
-            on_opacity=self._set_opacity,
-        )
-        self._appearance_panel.sync_values(self.scale, float(self.settings["opacity"]))
         self._build_menu()
 
         self.tray = QSystemTrayIcon(self)
@@ -269,6 +324,60 @@ class PetWindow(QWidget):
 
     def _on_screen_changed(self, *_args) -> None:
         self._clamp_to_screen()
+        self._sync_appearance_panel()
+        self._sync_animation()
+
+    def _screen_refresh_hz(self) -> float:
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is None:
+            return 60.0
+        hz = float(screen.refreshRate() or 60.0)
+        return max(60.0, min(360.0, hz))
+
+    def _active_fps_cap(self) -> int:
+        mode = self.settings["fps_mode"]
+        hz = self._screen_refresh_hz()
+        if mode == "eco":
+            return 30
+        if mode == "balanced":
+            return min(60, round(hz))
+        return min(120, round(hz))
+
+    def _focus_remaining_sec(self, now: int | None = None) -> int:
+        if self._focus_end_ms <= 0:
+            return 0
+        t = self._clock.elapsed() if now is None else now
+        return max(0, math.ceil((self._focus_end_ms - t) / 1000.0))
+
+    def _focus_progress(self, now: int) -> float:
+        if self._focus_end_ms <= 0:
+            return 0.0
+        span = max(1, self._focus_end_ms - self._focus_start_ms)
+        return max(0.0, min(1.0, (self._focus_end_ms - now) / span))
+
+    def _ensure_appearance_panel(self) -> AppearancePanel:
+        if self._appearance_panel is None:
+            self._appearance_panel = AppearancePanel(
+                self,
+                on_scale=self._set_scale,
+                on_opacity=self._set_opacity,
+                on_fps_mode=self._set_fps_mode,
+                on_focus_start=self._start_focus_timer,
+                on_focus_stop=self._stop_focus_timer,
+            )
+        return self._appearance_panel
+
+    def _sync_appearance_panel(self) -> None:
+        if self._appearance_panel is None:
+            return
+        self._appearance_panel.sync_values(
+            scale=self.scale,
+            opacity=float(self.settings["opacity"]),
+            fps_mode=self.settings["fps_mode"],
+            active_fps_cap=self._active_fps_cap(),
+            focus_remaining_sec=self._focus_remaining_sec(),
+            focus_total_min=self._focus_total_min,
+        )
 
     def _build_menu(self) -> None:
         self.menu = QMenu(self)
@@ -295,7 +404,24 @@ class PetWindow(QWidget):
             action.triggered.connect(lambda checked=False, selected=style: self._set_art_style(selected))
             self._art_actions[style] = action
 
-        self._act_appearance = self.menu.addAction("大小与透明度…", self._open_appearance_panel)
+        self._act_appearance = self.menu.addAction("外观与沙漏…", self._open_appearance_panel)
+
+        care_menu = self.menu.addMenu("陪伴与提醒")
+        care_menu.setStyleSheet(MENU_STYLE)
+        self._act_chime = care_menu.addAction("整点报刻微仪式")
+        self._act_chime.setCheckable(True)
+        self._act_chime.setChecked(self.settings["hourly_chime"])
+        self._act_chime.toggled.connect(self._set_hourly_chime)
+
+        self._act_sedentary = care_menu.addAction("久坐轻关照（50分钟）")
+        self._act_sedentary.setCheckable(True)
+        self._act_sedentary.setChecked(self.settings["sedentary_remind"])
+        self._act_sedentary.toggled.connect(self._set_sedentary_remind)
+
+        self._act_night_sleep = care_menu.addAction("深夜自动打盹")
+        self._act_night_sleep.setCheckable(True)
+        self._act_night_sleep.setChecked(self.settings["night_auto_sleep"])
+        self._act_night_sleep.toggled.connect(self._set_night_auto_sleep)
 
         self._act_bubble = self.menu.addAction("点击显示台词")
         self._act_bubble.setCheckable(True)
@@ -324,14 +450,20 @@ class PetWindow(QWidget):
         self._act_pass.setEnabled(self.tray.isVisible() or self.settings["click_through"])
         scale_pct = round(self.scale * 100)
         op_pct = round(float(self.settings["opacity"]) * 100)
-        self._act_appearance.setText(f"大小与透明度（{scale_pct}% · {op_pct}%）")
+        rem = self._focus_remaining_sec()
+        if rem > 0:
+            mins, secs = divmod(rem, 60)
+            self._act_appearance.setText(f"外观与沙漏（{scale_pct}% · {mins:02d}:{secs:02d}）")
+        else:
+            self._act_appearance.setText(f"外观与沙漏（{scale_pct}% · {op_pct}%）")
         apply_win_frosted_backdrop(self.menu, acrylic=False)
 
     def _open_appearance_panel(self) -> None:
         if not self.isVisible():
             self._wake_show()
-        self._appearance_panel.sync_values(self.scale, float(self.settings["opacity"]))
-        self._appearance_panel.popup_near(self)
+        panel = self._ensure_appearance_panel()
+        self._sync_appearance_panel()
+        panel.popup_near(self)
 
     def _set_art_style(self, style: str) -> None:
         if self.settings["art_style"] == style:
@@ -353,11 +485,70 @@ class PetWindow(QWidget):
         self.update(self._animation_region())
         self._persist()
 
+    def _set_fps_mode(self, mode: str) -> None:
+        if mode not in ("eco", "balanced", "high"):
+            return
+        self.settings["fps_mode"] = mode
+        self._last_activity_ms = self._clock.elapsed()
+        self._sync_appearance_panel()
+        self._sync_animation()
+        self._persist()
+
+    def _set_hourly_chime(self, enabled: bool) -> None:
+        self.settings["hourly_chime"] = enabled
+        self._last_chime_hour = dt.datetime.now().hour
+        self._persist()
+
+    def _set_sedentary_remind(self, enabled: bool) -> None:
+        self.settings["sedentary_remind"] = enabled
+        self._active_streak_sec = 0
+        self._persist()
+
+    def _set_night_auto_sleep(self, enabled: bool) -> None:
+        self.settings["night_auto_sleep"] = enabled
+        self._persist()
+
+    def _start_focus_timer(self, minutes: int) -> None:
+        mins = max(1, min(180, int(minutes)))
+        now = self._clock.elapsed()
+        self._focus_start_ms = now
+        self._focus_end_ms = now + mins * 60 * 1000
+        self._focus_total_min = mins
+        self._last_activity_ms = now
+        self._chime_start = now
+        if self.current_state == "sleep":
+            self._wake_show()
+        self._sync_appearance_panel()
+        self._sync_housekeeping()
+        self._sync_animation()
+        self._update_tray_tooltip()
+        self._show_bubble(f"沙漏倒转了。这 {mins} 分钟，我安静陪着你。")
+        self.update(self._animation_region())
+
+    def _stop_focus_timer(self) -> None:
+        if self._focus_end_ms <= 0:
+            return
+        self._focus_start_ms = 0
+        self._focus_end_ms = 0
+        self._focus_total_min = 0
+        self._sync_appearance_panel()
+        self._sync_housekeeping()
+        self._update_tray_tooltip()
+        self.update(self._animation_region())
+
+    def _update_tray_tooltip(self) -> None:
+        rem = self._focus_remaining_sec()
+        if rem > 0:
+            mins, secs = divmod(rem, 60)
+            self.tray.setToolTip(f"时寂 · 专注剩余 {mins:02d}:{secs:02d}")
+        else:
+            self.tray.setToolTip("时寂 · ShijiPet")
+
     def _set_opacity(self, alpha: float, persist: bool = True) -> None:
         clamped = round(max(OPACITY_MIN, min(OPACITY_MAX, float(alpha))), 2)
         self.settings["opacity"] = clamped
         self.setWindowOpacity(clamped)
-        self._appearance_panel.sync_values(self.scale, clamped)
+        self._sync_appearance_panel()
         if persist:
             self._persist()
 
@@ -385,6 +576,9 @@ class PetWindow(QWidget):
         self._gaze_x = self._gaze_target_x = 0.0
         self._twitch_start = -EAR_TWITCH_MS
         self._switch_start = -SWITCH_POP_MS
+        self._chime_start = -CHIME_RIPPLE_MS
+        self._sand.reset()
+        self._rain.reset(now)
         self._next_blink = self._new_blink_time(now)
         self._last_activity_ms = now
         self._sync_animation()
@@ -444,6 +638,7 @@ class PetWindow(QWidget):
     def _resize_pet(self) -> None:
         self.setFixedSize(round(244 * self.scale), round(263 * self.scale))
         self._bubble_font.setPointSize(max(8, min(11, round(10 * self.scale**0.45))))
+        self._focus_font.setPointSizeF(max(7.5, min(9.5, 8.2 * self.scale**0.4)))
         self._scaled_sprites.clear()
         self._sprite_cache_key = None
         self._shadow_pixmap = None
@@ -461,13 +656,89 @@ class PetWindow(QWidget):
         self._resize_pet()
         self.move(center - self.width() // 2, bottom - self.height())
         self._clamp_to_screen()
-        self._appearance_panel.sync_values(self.scale, float(self.settings["opacity"]))
+        self._sync_appearance_panel()
         if self._bubble_text:
             self._render_bubble()
         self._last_activity_ms = self._clock.elapsed()
         if persist:
             self._persist()
         self.update()
+
+    def _sync_housekeeping(self) -> None:
+        need = self.isVisible() or self._focus_end_ms > 0
+        if need and not self._housekeeping.isActive():
+            self._housekeeping.start()
+        elif not need and self._housekeeping.isActive():
+            self._housekeeping.stop()
+
+    def _housekeeping_tick(self) -> None:
+        now = self._clock.elapsed()
+        now_dt = dt.datetime.now()
+        self._current_hour = now_dt.hour
+
+        # 1. 时间沙漏专注计时检查
+        if self._focus_end_ms > 0:
+            rem = self._focus_remaining_sec(now)
+            if self._appearance_panel is not None and self._appearance_panel.isVisible():
+                self._appearance_panel.sync_focus(rem, self._focus_total_min)
+            if rem <= 0:
+                self._focus_start_ms = 0
+                self._focus_end_ms = 0
+                self._focus_total_min = 0
+                self._sync_appearance_panel()
+                self._update_tray_tooltip()
+                self._wake_show()
+                self._chime_start = now
+                self._happy(is_pat=False)
+                self._show_bubble("这一段专注的时光收束了。歇一口气，喝口水吧。")
+                self._sync_housekeeping()
+                return
+            if rem % 5 == 0 or rem <= 10:
+                self._update_tray_tooltip()
+            if self.isVisible() and self.settings["reduce_motion"]:
+                self.update(self._animation_region())
+
+        # 2. 整点报刻微仪式（不打断睡眠或拖动）
+        if (
+            self.settings["hourly_chime"]
+            and now_dt.hour != self._last_chime_hour
+        ):
+            self._last_chime_hour = now_dt.hour
+            if self.isVisible() and self.current_state == "idle" and not self._dragged and now_dt.minute <= 1:
+                self._chime_start = now
+                self._last_activity_ms = now
+                self._sync_animation()
+                if self.settings["click_action"] == "bubble":
+                    self._show_bubble(_format_chime_line(now_dt.hour))
+                self.update(self._animation_region())
+
+        # 3. 久坐轻关照（每 10 秒轮询一次 GetLastInputInfo，零常驻开销）
+        self._sedentary_poll_count += 1
+        if self.settings["sedentary_remind"] and self._sedentary_poll_count % 10 == 0:
+            idle_sec = _system_idle_seconds()
+            if idle_sec >= SEDENTARY_BREAK_SEC:
+                self._active_streak_sec = 0
+            else:
+                self._active_streak_sec += 10
+                if self._active_streak_sec >= SEDENTARY_LIMIT_SEC:
+                    self._active_streak_sec = 0
+                    if self.isVisible() and not self._dragged and self.current_state != "sleep":
+                        self._chime_start = now
+                        self._last_activity_ms = now
+                        self._sync_animation()
+                        self._show_bubble(self._pick_line(LINES_SEDENTARY))
+
+        # 4. 深夜自动乖乖打盹（23:00-04:59 静止 15 分钟且未在专注计时）
+        if (
+            self.settings["night_auto_sleep"]
+            and (self._current_hour >= 23 or self._current_hour < 5)
+            and self.isVisible()
+            and self.current_state == "idle"
+            and not self._dragged
+            and self._focus_end_ms <= 0
+            and now - self._last_activity_ms >= NIGHT_AUTO_SLEEP_MS
+        ):
+            self._sleep()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -476,23 +747,47 @@ class PetWindow(QWidget):
         self._last_activity_ms = now
         self._next_blink = self._new_blink_time(now)
         self._next_twitch = self._new_twitch_time(now)
+        self._rain.reset(now)
+        self._sync_housekeeping()
         self._sync_animation()
 
     def hideEvent(self, event) -> None:
         self._anim.stop()
         self._blink = False
+        self._hovered = False
+        self._cursor_local = None
         self._reset_drag()
         self._clear_bubble()
-        self._appearance_panel.hide()
+        if self._appearance_panel is not None:
+            self._appearance_panel.hide()
+        self._sync_housekeeping()
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:
         self._anim.stop()
         self._bubble_timer.stop()
         self._reaction_timer.stop()
-        self._appearance_panel.hide()
+        self._housekeeping.stop()
+        if self._appearance_panel is not None:
+            self._appearance_panel.hide()
         self._disconnect_screen_signals()
         super().closeEvent(event)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self._last_activity_ms = self._clock.elapsed()
+        self._sync_animation()
+        if self._focus_end_ms > 0:
+            self.update(self._animation_region())
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self._cursor_local = None
+        self._pat_last_x = None
+        if self._focus_end_ms > 0:
+            self.update(self._animation_region())
+        super().leaveEvent(event)
 
     def _handle_external_wake(self) -> None:
         if self.settings["click_through"]:
@@ -533,6 +828,8 @@ class PetWindow(QWidget):
             return True
         if _in_span(now, self._wake_start, WAKE_GLOW_MS):
             return True
+        if _in_span(now, self._chime_start, CHIME_RIPPLE_MS):
+            return True
         if _in_span(now, self._landing_start, LANDING_MS):
             return True
         if _in_span(now, self._switch_start, SWITCH_POP_MS):
@@ -545,28 +842,64 @@ class PetWindow(QWidget):
             return True
         return False
 
+    def _target_timer_spec(self, now: int) -> tuple[int, Qt.TimerType]:
+        """按帧率档位与屏幕刷新率动态分配 (interval_ms, timer_type)，高刷丝滑与深空闲省电兼得。"""
+        mode = self.settings["fps_mode"]
+        hz = self._screen_refresh_hz()
+        active = self._has_active_motion(now)
+
+        if mode == "eco":
+            if active:
+                return 33, Qt.TimerType.CoarseTimer
+            if self.current_state == "sleep":
+                return 105, Qt.TimerType.CoarseTimer
+            if now - self._last_activity_ms >= DEEP_IDLE_AFTER_MS and not self._blink and not self._hovered:
+                return 110, Qt.TimerType.CoarseTimer
+            return 64, Qt.TimerType.CoarseTimer
+
+        if mode == "balanced":
+            if active:
+                return 16, Qt.TimerType.PreciseTimer
+            if self.current_state == "sleep":
+                return 86, Qt.TimerType.CoarseTimer
+            if now - self._last_activity_ms >= DEEP_IDLE_AFTER_MS and not self._blink and not self._hovered:
+                return 88, Qt.TimerType.CoarseTimer
+            return 33, Qt.TimerType.CoarseTimer
+
+        # high 模式：交互真 120 FPS（300Hz 屏 8ms Precise），待机 60 FPS，深空闲退回 Coarse 省电
+        if active:
+            interval = max(8, int(1000.0 / min(120.0, hz)))
+            return interval, Qt.TimerType.PreciseTimer
+        if self.current_state == "sleep":
+            return 84, Qt.TimerType.CoarseTimer
+        if now - self._last_activity_ms >= DEEP_IDLE_AFTER_MS and not self._blink and not self._hovered:
+            return 80, Qt.TimerType.CoarseTimer
+        idle_interval = max(16, int(1000.0 / min(60.0, hz)))
+        return idle_interval, Qt.TimerType.PreciseTimer
+
     def _sync_animation(self) -> None:
         if not self.isVisible() or self.settings["reduce_motion"]:
             self._anim.stop()
             return
         now = self._clock.elapsed()
-        if self._has_active_motion(now):
-            interval = ACTIVE_FRAME_MS
-        elif self.current_state == "sleep":
-            interval = SLEEP_FRAME_MS
-        elif now - self._last_activity_ms >= DEEP_IDLE_AFTER_MS and not self._blink:
-            interval = DEEP_IDLE_FRAME_MS
-        else:
-            interval = IDLE_FRAME_MS
-        if not self._anim.isActive() or self._anim.interval() != interval:
+        interval, timer_type = self._target_timer_spec(now)
+        if not self._anim.isActive() or self._anim.interval() != interval or self._anim.timerType() != timer_type:
+            self._anim.setTimerType(timer_type)
             self._anim.start(interval)
+
+    def _character_target_rect(self) -> QRect:
+        base_top = round(59 * self.scale)
+        view = QRect(0, base_top, self.width(), self.height() - base_top).adjusted(
+            8, round(8 * self.scale), -8, -round(11 * self.scale)
+        )
+        return _fit_keep_aspect(self.sprites["idle"].size(), view)
 
     def _tick(self) -> None:
         now = self._clock.elapsed()
-        dt_sec = max(0.008, min(0.06, (now - self._last_tick_ms) / 1000.0))
+        dt_sec = max(0.004, min(0.06, (now - self._last_tick_ms) / 1000.0))
         self._last_tick_ms = now
 
-        # 眨眼 & 偶发抖耳
+        # 眨眼 & 偶发抖耳 & 低频目光趋近
         if self.current_state == "idle" and not self._dragged:
             if now >= self._next_blink:
                 self._blink_until = now + BLINK_DURATION_MS
@@ -577,19 +910,17 @@ class PetWindow(QWidget):
                 self._twitch_start = now
                 self._next_twitch = self._new_twitch_time(now)
 
-            # 低频目光趋近：仅每 320ms 采样一次鼠标位置
             if now - self._last_gaze_sample_ms >= GAZE_SAMPLE_MS:
                 self._last_gaze_sample_ms = now
                 cursor = QCursor.pos()
                 center = self.frameGeometry().center()
                 dx = cursor.x() - center.x()
                 dy = cursor.y() - center.y()
-                dist_sq = dx * dx + dy * dy
-                if dist_sq < 560 * 560:
+                if dx * dx + dy * dy < 560 * 560:
                     self._gaze_target_x = max(-1.0, min(1.0, dx / 260.0))
                 else:
                     self._gaze_target_x = 0.0
-            self._gaze_x += (self._gaze_target_x - self._gaze_x) * min(1.0, dt_sec * 4.5)
+            self._gaze_x += (self._gaze_target_x - self._gaze_x) * min(1.0, dt_sec * 5.0)
         else:
             self._blink = False
             self._gaze_target_x = 0.0
@@ -597,8 +928,8 @@ class PetWindow(QWidget):
 
         # 二阶阻尼弹簧更新（拖动摆动 + 松手自然回正）
         if self._dragged or abs(self._drag_angle) > 0.05 or abs(self._drag_angle_vel) > 0.15:
-            stiffness = 140.0 if self._dragged else 185.0
-            damping = 14.0 if self._dragged else 15.5
+            stiffness = 148.0 if self._dragged else 190.0
+            damping = 14.2 if self._dragged else 15.8
             acc = (self._drag_target_angle - self._drag_angle) * stiffness - self._drag_angle_vel * damping
             self._drag_angle_vel += acc * dt_sec
             self._drag_angle += self._drag_angle_vel * dt_sec
@@ -608,6 +939,17 @@ class PetWindow(QWidget):
             elif abs(self._drag_angle) < 0.05 and abs(self._drag_angle_vel) < 0.15:
                 self._drag_angle = 0.0
                 self._drag_angle_vel = 0.0
+
+        # 可交互「时之沙」粒子步进
+        if self.current_state == "idle" or self._dragged:
+            self._sand.step(
+                dt_sec=dt_sec,
+                now=now,
+                rect=self._character_target_rect(),
+                scale=self.scale,
+                cursor_local=self._cursor_local if self._hovered else None,
+                is_dragged=self._dragged,
+            )
 
         self._sync_animation()
         region = self._animation_region()
@@ -674,6 +1016,7 @@ class PetWindow(QWidget):
         event.accept()
 
     def mouseMoveEvent(self, event) -> None:
+        self._cursor_local = event.position()
         if self._drag_start is None or not event.buttons() & Qt.LeftButton:
             if not event.buttons():
                 self._track_head_pat(event.position().toPoint())
@@ -730,6 +1073,8 @@ class PetWindow(QWidget):
             now = self._clock.elapsed()
             self._landing_start = now
             self._last_activity_ms = now
+            if not self.settings["reduce_motion"]:
+                self._sand.trigger_landing_burst()
             self._clamp_to_screen()
             self._persist()
             if (
@@ -756,7 +1101,7 @@ class PetWindow(QWidget):
         return choice
 
     def _pick_greeting_line(self) -> str:
-        hour = dt.datetime.now().hour
+        hour = self._current_hour
         if 5 <= hour < 11:
             time_pool = LINES_MORNING
         elif 11 <= hour < 17:
@@ -765,7 +1110,6 @@ class PetWindow(QWidget):
             time_pool = LINES_EVENING
         else:
             time_pool = LINES_LATE_NIGHT
-        # 约 40% 概率触发当前时段台词，其余从经典库抽取
         pool = time_pool if random.random() < 0.4 else LINES
         return self._pick_line(pool)
 
@@ -911,7 +1255,6 @@ class PetWindow(QWidget):
         panel.addRoundedRect(QRectF(pad + 1, pad + 1, width - 2, height - 1), 11, 11)
         shape = panel.united(tail)
 
-        # 轻柔底层投影
         painter.save()
         painter.translate(0, 1.5)
         painter.setPen(Qt.NoPen)
@@ -975,32 +1318,21 @@ class PetWindow(QWidget):
             self._scaled_sprites[state] = sprite
         return self._scaled_sprites[state]
 
-    def _contact_shadow(self, target_width: int) -> QPixmap:
+    def _contact_shadow(self, target_width: int) -> tuple[QPixmap, float, float]:
+        """日影随刻：按小时段缓存柔和脚底投影，返回 (pixmap, 水平偏移比, 宽度系数)。"""
+        bucket, offset_x, stretch_x, core, mid = solar_shadow_profile(self._current_hour)
         dpr = min(self.devicePixelRatioF(), 3.0)
         sw = max(24, round(target_width * 0.62))
         sh = max(8, round(sw * 0.2))
-        key = (sw, dpr)
+        key = (sw, dpr, bucket)
         if self._shadow_pixmap is None or self._shadow_cache_key != key:
-            pm = QPixmap(math.ceil(sw * dpr), math.ceil(sh * dpr))
-            pm.setDevicePixelRatio(dpr)
-            pm.fill(Qt.transparent)
-            p = QPainter(pm)
-            p.setRenderHint(QPainter.Antialiasing)
-            grad = QRadialGradient(sw / 2.0, sh / 2.0, sw / 2.0)
-            grad.setColorAt(0.0, QColor(34, 28, 52, 78))
-            grad.setColorAt(0.6, QColor(34, 28, 52, 34))
-            grad.setColorAt(1.0, QColor(34, 28, 52, 0))
-            p.setPen(Qt.NoPen)
-            p.setBrush(QBrush(grad))
-            p.drawEllipse(QRectF(0, 0, sw, sh))
-            p.end()
-            self._shadow_pixmap = pm
+            self._shadow_pixmap = build_shadow_pixmap(sw, sh, dpr, core, mid)
             self._shadow_cache_key = key
-        return self._shadow_pixmap
+        return self._shadow_pixmap, offset_x, stretch_x
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         now = self._clock.elapsed()
         if event.rect().intersects(self._animation_region()):
             self._draw_character(painter, now)
@@ -1021,32 +1353,43 @@ class PetWindow(QWidget):
         elif self._blink and "blink" in self.sprites:
             pose = "blink"
 
-        base_top = round(59 * self.scale)
-        view = QRect(0, base_top, self.width(), self.height() - base_top).adjusted(
-            8, round(8 * self.scale), -8, -round(11 * self.scale)
-        )
-        target = _fit_keep_aspect(self.sprites["idle"].size(), view)
+        target = self._character_target_rect()
         sprite = self._sprite_at_size(pose, target)
         dx, dy, angle, stretch = self._motion(now) if moving else (0.0, 0.0, 0.0, 0.0)
 
-        # 脚底柔和接地阴影（随离地高度动态缩放与变淡）
-        shadow = self._contact_shadow(target.width())
+        # 1. 日影随刻脚底投影（零矢量重绘，仅单次 blit）
+        shadow, solar_ox, solar_sx = self._contact_shadow(target.width())
         sw = shadow.width() / shadow.devicePixelRatio()
         sh = shadow.height() / shadow.devicePixelRatio()
         lift_ratio = max(0.0, min(1.0, -dy / 14.0))
-        shadow_scale = (0.76 if self._dragged else 1.0) * (1.0 - lift_ratio * 0.22) * (1.0 - stretch * 0.7)
+        s_scale_x = (0.76 if self._dragged else 1.0) * (1.0 - lift_ratio * 0.22) * (1.0 - stretch * 0.7) * solar_sx
+        s_scale_y = (0.76 if self._dragged else 1.0) * (1.0 - lift_ratio * 0.22) * (1.0 - stretch * 0.7)
         shadow_alpha = (0.45 if self._dragged else 1.0) * (1.0 - lift_ratio * 0.45)
         painter.save()
         painter.setOpacity(max(0.15, min(1.0, shadow_alpha)))
-        cx = target.center().x() + 0.5 + dx * self.scale * 0.4
+        cx = target.center().x() + 0.5 + (dx * 0.4 + target.width() * solar_ox) * self.scale
         cy = target.bottom() + 1.0
         painter.drawPixmap(
-            QRectF(cx - sw * shadow_scale / 2.0, cy - sh * shadow_scale / 2.0, sw * shadow_scale, sh * shadow_scale),
+            QRectF(cx - sw * s_scale_x / 2.0, cy - sh * s_scale_y / 2.0, sw * s_scale_x, sh * s_scale_y),
             shadow,
             QRectF(shadow.rect()),
         )
         painter.restore()
 
+        # 2. 时间沙漏脚底专注进度光环（位于脚底后层，零裁切）
+        if self._focus_end_ms > 0:
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            draw_focus_arc(
+                painter,
+                target,
+                self.height(),
+                self.scale,
+                self._focus_progress(now),
+            )
+            painter.restore()
+
+        # 3. 主立绘位图（关闭矢量抗锯齿以减轻合成负载）
         pivot = QPointF(target.center().x() + 0.5, target.bottom() + 0.5)
         painter.save()
         painter.translate(pivot + QPointF(dx * self.scale, dy * self.scale))
@@ -1055,18 +1398,44 @@ class PetWindow(QWidget):
         painter.drawPixmap(QRectF(target).translated(-pivot), sprite, QRectF(sprite.rect()))
         painter.restore()
 
-        if moving and not self._dragged:
-            if state == "idle":
-                self._draw_time_sand(painter, target, now)
+        # 3.5 专注悬停前景倒计时胶囊（清晰浮于前景）
+        if self._focus_end_ms > 0 and self._hovered:
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            draw_focus_pill(
+                painter,
+                target,
+                self.height(),
+                self._focus_remaining_sec(now),
+                self._focus_font,
+            )
+            painter.restore()
+
+        # 4. 矢量微特效（仅此阶段开启 Antialiasing）
+        if moving:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            art_style = self.settings["art_style"]
+            if self._dragged:
+                self._sand.draw(painter, target, now, self.scale, is_dragged=True)
+            elif state == "idle":
+                self._sand.draw(painter, target, now, self.scale, is_dragged=False)
+                self._rain.draw(painter, target, now, self.scale, art_style)
                 if _in_span(now, self._wake_start, WAKE_GLOW_MS):
-                    self._draw_wake_glow(painter, target, now - self._wake_start)
+                    draw_watch_ripple(painter, target, now - self._wake_start, WAKE_GLOW_MS, self.scale, art_style, False)
+                if _in_span(now, self._chime_start, CHIME_RIPPLE_MS):
+                    draw_watch_ripple(
+                        painter, target, now - self._chime_start, CHIME_RIPPLE_MS, self.scale, art_style, True
+                    )
             elif state == "happy":
                 self._draw_glints(painter, target, now - self._reaction_start)
+                if _in_span(now, self._chime_start, CHIME_RIPPLE_MS):
+                    draw_watch_ripple(
+                        painter, target, now - self._chime_start, CHIME_RIPPLE_MS, self.scale, art_style, True
+                    )
             elif state == "sleep":
                 self._draw_sleep(painter, target, now)
 
     def _motion(self, now: int) -> tuple[float, float, float, float]:
-        # 立绘切换轻弹缩放补偿
         switch_stretch = 0.0
         if _in_span(now, self._switch_start, SWITCH_POP_MS):
             st = (now - self._switch_start) / SWITCH_POP_MS
@@ -1090,58 +1459,28 @@ class PetWindow(QWidget):
 
         if _in_span(now, self._landing_start, LANDING_MS):
             t = (now - self._landing_start) / LANDING_MS
-            # 阻尼压扁再轻弹，并融合松手后的残余弹簧摆动
             squash = -0.075 * math.sin(math.pi * min(t * 1.45, 1.0)) * math.exp(-t * 2.1)
             rebound = 0.022 * math.sin(math.pi * max(0.0, (t - 0.45) / 0.55))
             return 0.0, 0.0, self._drag_angle, squash + rebound + switch_stretch
 
         if self.current_state == "sleep":
-            phase = math.tau * now / SLEEP_BREATH_CYCLE_MS
-            return 0.0, 0.0, 0.25 * math.sin(phase * 0.5), 0.019 * math.sin(phase) + switch_stretch
+            cycle_ms, amp = circadian_breath_params(self._current_hour, is_sleep=True)
+            phase = math.tau * now / cycle_ms
+            return 0.0, 0.0, 0.25 * math.sin(phase * 0.5), 0.019 * amp * math.sin(phase) + switch_stretch
 
-        # 待机：柔和呼吸 + 错相微摆 + 偶发抖耳 + 低频看向光标
-        phase = math.tau * now / BREATH_CYCLE_MS
-        secondary = 0.42 * math.sin(math.tau * now / 2300.0 + 0.8)
+        # 待机：昼夜呼吸节律 + 错相微摆 + 偶发抖耳 + 低频看向光标
+        cycle_ms, amp = circadian_breath_params(self._current_hour, is_sleep=False)
+        phase = math.tau * now / cycle_ms
+        secondary = 0.42 * amp * math.sin(math.tau * now / 2300.0 + 0.8)
         twitch = 0.0
         if _in_span(now, self._twitch_start, EAR_TWITCH_MS):
             tt = (now - self._twitch_start) / EAR_TWITCH_MS
             twitch = 1.9 * math.sin(tt * math.tau * 2.0) * (1.0 - tt)
         dx = self._gaze_x * 2.1
-        dy = -1.35 * (1.0 + math.sin(phase))
-        angle = 0.36 * math.sin(phase) + secondary + twitch + self._gaze_x * 1.45 + self._drag_angle
-        stretch = 0.017 * math.sin(phase) + switch_stretch
+        dy = -1.35 * amp * (1.0 + math.sin(phase))
+        angle = 0.36 * amp * math.sin(phase) + secondary + twitch + self._gaze_x * 1.45 + self._drag_angle
+        stretch = 0.017 * amp * math.sin(phase) + switch_stretch
         return dx, dy, angle, stretch
-
-    def _draw_time_sand(self, painter: QPainter, rect: QRect, now: int) -> None:
-        painter.setPen(Qt.NoPen)
-        for rx, ry, phase, period, radius, hex_color in _TIME_SAND_SPECS:
-            progress = ((now + phase * 1000.0) % period) / period
-            strength = math.sin(math.pi * progress)
-            if strength <= 0.06:
-                continue
-            color = QColor(hex_color)
-            color.setAlpha(round(135 * strength))
-            painter.setBrush(color)
-            cx = rect.left() + rect.width() * rx + math.sin(progress * math.tau + phase) * 4.5 * self.scale
-            cy = rect.top() + rect.height() * ry - progress * 16.0 * self.scale
-            r = radius * (0.75 + 0.45 * strength) * self.scale
-            painter.drawEllipse(QPointF(cx, cy), r, r)
-
-    def _draw_wake_glow(self, painter: QPainter, rect: QRect, elapsed: int) -> None:
-        t = elapsed / WAKE_GLOW_MS
-        strength = math.sin(math.pi * max(0.0, min(1.0, t)))
-        if strength <= 0.02:
-            return
-        cx = rect.left() + rect.width() * 0.56
-        cy = rect.top() + rect.height() * 0.64
-        radius = (11.0 + 10.0 * t) * self.scale
-        grad = QRadialGradient(cx, cy, radius)
-        grad.setColorAt(0.0, QColor(246, 224, 152, round(175 * strength)))
-        grad.setColorAt(0.55, QColor(235, 200, 118, round(85 * strength)))
-        grad.setColorAt(1.0, QColor(235, 200, 118, 0))
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(grad))
-        painter.drawEllipse(QPointF(cx, cy), radius, radius)
 
     def _draw_glints(self, painter: QPainter, rect: QRect, elapsed: int) -> None:
         painter.setPen(Qt.NoPen)

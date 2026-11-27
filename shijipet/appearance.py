@@ -1,4 +1,4 @@
-"""透明磨砂外观调节悬浮卡片（大小 & 透明度实时滑动条）。
+"""透明磨砂外观与沙漏控制卡片（大小 / 透明度 / 帧率档位 / 专注时间沙漏）。
 
 Windows 11 下启用原生 DWM 圆角与亚克力磨砂背景；其它环境自动回退至半透明渐变玻璃层，
 零外部依赖、零 QTimer、零运行时对象分配，兼容 1,000 轮压测。
@@ -96,7 +96,7 @@ class FrostedSlider(QWidget):
         self._dragging = False
         self._hovered = False
         self.setFixedHeight(26)
-        self.setMinimumWidth(210)
+        self.setMinimumWidth(220)
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
 
@@ -243,6 +243,30 @@ QPushButton[active="true"] {
 }
 """
 
+_GOLD_CHIP_STYLE = """
+QPushButton {
+    background: rgba(242, 212, 147, 22);
+    border: 1px solid rgba(242, 212, 147, 56);
+    border-radius: 7px;
+    color: #efe2c6;
+    padding: 4px 4px;
+    min-width: 0px;
+    font-family: "Microsoft YaHei UI";
+    font-size: 11px;
+}
+QPushButton:hover {
+    background: rgba(242, 212, 147, 62);
+    border-color: rgba(248, 226, 174, 130);
+    color: #ffffff;
+}
+QPushButton[active="true"] {
+    background: rgba(232, 194, 114, 108);
+    border: 1px solid rgba(252, 232, 182, 185);
+    color: #ffffff;
+    font-weight: 600;
+}
+"""
+
 _CLOSE_STYLE = """
 QPushButton {
     background: transparent;
@@ -265,7 +289,20 @@ QLabel {
     border-radius: 7px;
     color: #f8f2ff;
     padding: 1px 8px;
-    font-family: "Segoe UI";
+    font-family: "Microsoft YaHei UI";
+    font-size: 11px;
+    font-weight: 600;
+}
+"""
+
+_GOLD_BADGE_STYLE = """
+QLabel {
+    background: rgba(235, 198, 122, 46);
+    border: 1px solid rgba(248, 224, 168, 92);
+    border-radius: 7px;
+    color: #fbf0d3;
+    padding: 1px 8px;
+    font-family: "Microsoft YaHei UI";
     font-size: 11px;
     font-weight: 600;
 }
@@ -273,33 +310,39 @@ QLabel {
 
 
 class AppearancePanel(QWidget):
-    """透明磨砂悬浮外观卡片：实时调节大小（50%~200%）与透明度（40%~100%）。"""
+    """透明磨砂悬浮控制卡片：大小、透明度、帧率档位与时间沙漏专注计时。"""
 
     def __init__(
         self,
         parent: QWidget,
         on_scale: Callable[[float, bool], None],
         on_opacity: Callable[[float, bool], None],
+        on_fps_mode: Callable[[str], None],
+        on_focus_start: Callable[[int], None],
+        on_focus_stop: Callable[[], None],
     ) -> None:
         super().__init__(parent)
         self._on_scale = on_scale
         self._on_opacity = on_opacity
+        self._on_fps_mode = on_fps_mode
+        self._on_focus_start = on_focus_start
+        self._on_focus_stop = on_focus_stop
         self._acrylic_active = False
         self._syncing = False
 
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setFixedWidth(308)
+        self.setFixedWidth(318)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 13, 16, 15)
-        root.setSpacing(10)
+        root.setSpacing(9)
 
-        # 顶栏标题 + 关闭（左侧预留 14px 给矢量四角星）
+        # 顶栏标题 + 关闭（左侧预留 15px 给矢量四角星）
         header = QHBoxLayout()
         header.setContentsMargins(15, 0, 0, 0)
         header.setSpacing(6)
-        title = QLabel("外观调节", self)
+        title = QLabel("外观与沙漏", self)
         title.setFont(QFont("Microsoft YaHei UI", 10, QFont.Weight.DemiBold))
         title.setStyleSheet("color: #f8f2ff; background: transparent;")
         subtitle = QLabel("实时预览", self)
@@ -349,7 +392,7 @@ class AppearancePanel(QWidget):
 
         # 区块 2：透明度（40% ~ 100%）
         op_row = QHBoxLayout()
-        op_row.setContentsMargins(0, 4, 0, 0)
+        op_row.setContentsMargins(0, 3, 0, 0)
         op_lbl = QLabel("透明度", self)
         op_lbl.setFont(QFont("Microsoft YaHei UI", 9))
         op_lbl.setStyleSheet("color: #e6ddf7; background: transparent;")
@@ -379,9 +422,72 @@ class AppearancePanel(QWidget):
             self._opacity_chips[pct] = btn
         root.addLayout(op_presets)
 
+        # 区块 3：动态帧率档位
+        fps_row = QHBoxLayout()
+        fps_row.setContentsMargins(0, 4, 0, 0)
+        fps_lbl = QLabel("动画帧率", self)
+        fps_lbl.setFont(QFont("Microsoft YaHei UI", 9))
+        fps_lbl.setStyleSheet("color: #e6ddf7; background: transparent;")
+        self._fps_badge = QLabel("120 FPS", self)
+        self._fps_badge.setStyleSheet(_BADGE_STYLE)
+        fps_row.addWidget(fps_lbl)
+        fps_row.addStretch(1)
+        fps_row.addWidget(self._fps_badge)
+        root.addLayout(fps_row)
+
+        self._fps_chips: dict[str, QPushButton] = {}
+        fps_presets = QHBoxLayout()
+        fps_presets.setSpacing(6)
+        for text, mode in (("省电 30Hz", "eco"), ("均衡 60Hz", "balanced"), ("高刷 120Hz", "high")):
+            btn = QPushButton(text, self)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setStyleSheet(_CHIP_STYLE)
+            btn.clicked.connect(lambda _=False, m=mode: self._pick_fps(m))
+            fps_presets.addWidget(btn)
+            self._fps_chips[mode] = btn
+        root.addLayout(fps_presets)
+
+        # 区块 4：时间沙漏（离线专注计时）
+        focus_row = QHBoxLayout()
+        focus_row.setContentsMargins(0, 4, 0, 0)
+        focus_lbl = QLabel("时间沙漏 · 专注", self)
+        focus_lbl.setFont(QFont("Microsoft YaHei UI", 9))
+        focus_lbl.setStyleSheet("color: #f3e4c3; background: transparent;")
+        self._focus_badge = QLabel("未开启", self)
+        self._focus_badge.setStyleSheet(_BADGE_STYLE)
+        focus_row.addWidget(focus_lbl)
+        focus_row.addStretch(1)
+        focus_row.addWidget(self._focus_badge)
+        root.addLayout(focus_row)
+
+        self._focus_chips: dict[int, QPushButton] = {}
+        focus_presets = QHBoxLayout()
+        focus_presets.setSpacing(6)
+        for text, mins in (("15 分钟", 15), ("25 分钟", 25), ("45 分钟", 45)):
+            btn = QPushButton(text, self)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setStyleSheet(_GOLD_CHIP_STYLE)
+            btn.clicked.connect(lambda _=False, m=mins: self._on_focus_start(m))
+            focus_presets.addWidget(btn)
+            self._focus_chips[mins] = btn
+        self._focus_stop_btn = QPushButton("停止", self)
+        self._focus_stop_btn.setCursor(Qt.PointingHandCursor)
+        self._focus_stop_btn.setStyleSheet(_CHIP_STYLE)
+        self._focus_stop_btn.clicked.connect(self._on_focus_stop)
+        focus_presets.addWidget(self._focus_stop_btn)
+        root.addLayout(focus_presets)
+
         self.adjustSize()
 
-    def sync_values(self, scale: float, opacity: float) -> None:
+    def sync_values(
+        self,
+        scale: float,
+        opacity: float,
+        fps_mode: str = "high",
+        active_fps_cap: int = 120,
+        focus_remaining_sec: int = 0,
+        focus_total_min: int = 0,
+    ) -> None:
         self._syncing = True
         try:
             scale_pct = round(scale * 100)
@@ -390,25 +496,49 @@ class AppearancePanel(QWidget):
             self._opacity_slider.setValue(op_pct, emit=False)
             self._scale_badge.setText(f"{scale_pct}%")
             self._opacity_badge.setText(f"{op_pct}%")
-            self._refresh_chips(self._scale_chips, scale_pct)
-            self._refresh_chips(self._opacity_chips, op_pct)
+            self._refresh_num_chips(self._scale_chips, scale_pct)
+            self._refresh_num_chips(self._opacity_chips, op_pct)
+
+            self._fps_badge.setText(f"{active_fps_cap} FPS")
+            for mode, btn in self._fps_chips.items():
+                self._set_active(btn, mode == fps_mode)
+
+            self.sync_focus(focus_remaining_sec, focus_total_min)
         finally:
             self._syncing = False
 
+    def sync_focus(self, remaining_sec: int, total_min: int) -> None:
+        if remaining_sec > 0:
+            mins, secs = divmod(remaining_sec, 60)
+            self._focus_badge.setText(f"{mins:02d}:{secs:02d}")
+            self._focus_badge.setStyleSheet(_GOLD_BADGE_STYLE)
+            self._focus_stop_btn.setEnabled(True)
+            for m, btn in self._focus_chips.items():
+                self._set_active(btn, m == total_min)
+        else:
+            self._focus_badge.setText("未开启")
+            self._focus_badge.setStyleSheet(_BADGE_STYLE)
+            self._focus_stop_btn.setEnabled(False)
+            for btn in self._focus_chips.values():
+                self._set_active(btn, False)
+
     @staticmethod
-    def _refresh_chips(chips: dict[int, QPushButton], current: int) -> None:
+    def _set_active(btn: QPushButton, active: bool) -> None:
+        if btn.property("active") != active:
+            btn.setProperty("active", active)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    @classmethod
+    def _refresh_num_chips(cls, chips: dict[int, QPushButton], current: int) -> None:
         for pct, btn in chips.items():
-            active = abs(current - pct) <= 1
-            if btn.property("active") != active:
-                btn.setProperty("active", active)
-                btn.style().unpolish(btn)
-                btn.style().polish(btn)
+            cls._set_active(btn, abs(current - pct) <= 1)
 
     def _handle_scale_live(self, pct: int) -> None:
         if self._syncing:
             return
         self._scale_badge.setText(f"{pct}%")
-        self._refresh_chips(self._scale_chips, pct)
+        self._refresh_num_chips(self._scale_chips, pct)
         self._on_scale(pct / 100.0, False)
 
     def _handle_scale_commit(self, pct: int) -> None:
@@ -424,7 +554,7 @@ class AppearancePanel(QWidget):
         if self._syncing:
             return
         self._opacity_badge.setText(f"{pct}%")
-        self._refresh_chips(self._opacity_chips, pct)
+        self._refresh_num_chips(self._opacity_chips, pct)
         self._on_opacity(pct / 100.0, False)
 
     def _handle_opacity_commit(self, pct: int) -> None:
@@ -436,6 +566,11 @@ class AppearancePanel(QWidget):
         self._opacity_slider.setValue(pct, emit=True)
         self._on_opacity(pct / 100.0, True)
 
+    def _pick_fps(self, mode: str) -> None:
+        if self._syncing:
+            return
+        self._on_fps_mode(mode)
+
     def popup_near(self, anchor: QWidget) -> None:
         """在时寂身侧智能弹出，优先靠左/靠右且绝不超出当前屏幕。"""
         self.adjustSize()
@@ -444,7 +579,6 @@ class AppearancePanel(QWidget):
 
         gap = 12
         anchor_rect = anchor.frameGeometry()
-        # 优先放在时寂左侧（桌宠通常在右下角），放不下就放到右侧
         if anchor_rect.left() - self.width() - gap >= area.left():
             x = anchor_rect.left() - self.width() - gap
         else:
@@ -485,14 +619,12 @@ class AppearancePanel(QWidget):
         path.addRoundedRect(rect, radius, radius)
 
         if self._acrylic_active:
-            # 亚克力真磨砂层由 DWM 承载，这里只叠一层极轻的玻璃顶部高光与镜面细边
             sheen = QLinearGradient(0, 0, 0, self.height())
             sheen.setColorAt(0.0, QColor(246, 238, 255, 28))
             sheen.setColorAt(0.32, QColor(220, 204, 250, 8))
             sheen.setColorAt(1.0, QColor(20, 16, 32, 24))
             p.fillPath(path, QBrush(sheen))
         else:
-            # 回退态（Win10 / offscreen）：精致半透明深紫磨砂渐变底
             bg = QLinearGradient(0, 0, 0, self.height())
             bg.setColorAt(0.0, QColor(42, 36, 62, 204))
             bg.setColorAt(1.0, QColor(26, 22, 40, 218))
@@ -507,7 +639,7 @@ class AppearancePanel(QWidget):
         p.setBrush(Qt.NoBrush)
         p.drawPath(path)
 
-        # 标题左侧矢量四角星（避免系统字体缺字）
+        # 标题左侧矢量四角星
         sx, sy, span, inset = 22.0, 24.0, 5.2, 1.55
         star = QPainterPath()
         star.moveTo(sx, sy - span)
