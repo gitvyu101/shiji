@@ -7,7 +7,7 @@ from pathlib import Path
 
 import PyInstaller.__main__
 
-DEFAULT_VERSION = "v0.6"
+DEFAULT_VERSION = "v0.7"
 
 
 def build(version: str = DEFAULT_VERSION) -> None:
@@ -27,6 +27,6 @@ def build(version: str = DEFAULT_VERSION) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default=DEFAULT_VERSION, help="Release subfolder name (default: v0.6)")
+    parser.add_argument("--version", default=DEFAULT_VERSION, help="Release subfolder name (default: v0.7)")
     args = parser.parse_args()
     build(args.version)

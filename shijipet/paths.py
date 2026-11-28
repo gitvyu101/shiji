@@ -28,6 +28,7 @@ QA_DIR = os.path.join(PROJECT_ROOT, "qa")
 # 设置持久化目录：用户 AppData，跨重启稳定。
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "ShijiPet")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "settings.json")
+JOURNAL_PATH = os.path.join(CONFIG_DIR, "journal.json")
 
 # 两套立绘各自使用统一画布和脚底基线（启动期常驻核心姿态）。
 CHIBI_SPRITE_FILES = {

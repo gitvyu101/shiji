@@ -295,6 +295,18 @@ QLabel {
 }
 """
 
+_JOURNAL_STYLE = """
+QLabel {
+    background: rgba(255, 255, 255, 10);
+    border: 1px solid rgba(240, 224, 186, 42);
+    border-radius: 8px;
+    color: #dfd2f3;
+    padding: 5px 10px;
+    font-family: "Microsoft YaHei UI";
+    font-size: 11px;
+}
+"""
+
 _GOLD_BADGE_STYLE = """
 QLabel {
     background: rgba(235, 198, 122, 46);
@@ -477,6 +489,11 @@ class AppearancePanel(QWidget):
         focus_presets.addWidget(self._focus_stop_btn)
         root.addLayout(focus_presets)
 
+        # 区块 5：瞬光手札（纯离线专注累计）
+        self._journal_label = QLabel("瞬光手札 · 尚未收束时光碎片", self)
+        self._journal_label.setStyleSheet(_JOURNAL_STYLE)
+        root.addWidget(self._journal_label)
+
         self.adjustSize()
 
     def sync_values(
@@ -487,6 +504,7 @@ class AppearancePanel(QWidget):
         active_fps_cap: int = 120,
         focus_remaining_sec: int = 0,
         focus_total_min: int = 0,
+        journal_summary: dict[str, int] | None = None,
     ) -> None:
         self._syncing = True
         try:
@@ -504,8 +522,19 @@ class AppearancePanel(QWidget):
                 self._set_active(btn, mode == fps_mode)
 
             self.sync_focus(focus_remaining_sec, focus_total_min)
+            if journal_summary is not None:
+                self.sync_journal(journal_summary)
         finally:
             self._syncing = False
+
+    def sync_journal(self, summary: dict[str, int]) -> None:
+        today_m = int(summary.get("today_minutes", 0))
+        week_m = int(summary.get("week_minutes", 0))
+        sessions = int(summary.get("total_sessions", 0))
+        if sessions <= 0:
+            self._journal_label.setText("瞬光手札 · 尚未收束时光碎片")
+        else:
+            self._journal_label.setText(f"瞬光手札 · 今日 {today_m} 分 · 本周 {week_m} 分 · 共 {sessions} 次")
 
     def sync_focus(self, remaining_sec: int, total_min: int) -> None:
         if remaining_sec > 0:

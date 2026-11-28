@@ -19,6 +19,10 @@ DEFAULTS = {
     "hourly_chime": True,
     "sedentary_remind": True,
     "night_auto_sleep": True,
+    "lock_auto_sleep": True,
+    "fullscreen_mode": "quiet",  # off / quiet / hide
+    "perch_mode": "free",  # free / taskbar / window
+    "edge_snap": True,
     "pos": None,  # [x, y] 窗口左上角，None 表示首次启动靠右下角
     "state": "idle",  # idle / happy / sleep
     "click_action": "bubble",  # bubble / happy
@@ -27,6 +31,8 @@ DEFAULTS = {
 VALID_STATES = {"idle", "happy", "sleep"}
 VALID_CLICK = {"bubble", "happy"}
 VALID_FPS_MODES = {"eco", "balanced", "high"}
+VALID_FULLSCREEN_MODES = {"off", "quiet", "hide"}
+VALID_PERCH_MODES = {"free", "taskbar", "window"}
 SCALE_MIN, SCALE_MAX = 0.5, 2.0
 OPACITY_MIN, OPACITY_MAX = 0.4, 1.0
 
@@ -54,6 +60,8 @@ def _sanitize(data: dict) -> dict:
         "hourly_chime",
         "sedentary_remind",
         "night_auto_sleep",
+        "lock_auto_sleep",
+        "edge_snap",
     ):
         if isinstance(data.get(key), bool):
             out[key] = data[key]
@@ -65,6 +73,14 @@ def _sanitize(data: dict) -> dict:
     fps_mode = data.get("fps_mode")
     if isinstance(fps_mode, str) and fps_mode in VALID_FPS_MODES:
         out["fps_mode"] = fps_mode
+
+    fs_mode = data.get("fullscreen_mode")
+    if isinstance(fs_mode, str) and fs_mode in VALID_FULLSCREEN_MODES:
+        out["fullscreen_mode"] = fs_mode
+
+    perch_mode = data.get("perch_mode")
+    if isinstance(perch_mode, str) and perch_mode in VALID_PERCH_MODES:
+        out["perch_mode"] = perch_mode
 
     # scale
     try:
@@ -150,7 +166,10 @@ def save_settings(data: dict) -> None:
             temp_path = temp.name
             json.dump(data, temp, ensure_ascii=False, indent=2, allow_nan=False)
         os.replace(temp_path, CONFIG_PATH)
-    except (OSError, ValueError):
+        temp_path = None
+    except (OSError, ValueError, TypeError):
+        pass
+    finally:
         if temp_path is not None:
             try:
                 os.unlink(temp_path)

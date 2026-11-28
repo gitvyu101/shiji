@@ -1,4 +1,4 @@
-"""时寂桌面窗口、高刷物理引擎、多姿态状态机、交互微特效、报刻/久坐关照与时间沙漏（v0.6）。"""
+"""时寂桌面窗口、高刷物理引擎、多姿态状态机、桌面原生感知与时间沙漏（v0.7）。"""
 from __future__ import annotations
 
 from collections import deque
@@ -10,7 +10,7 @@ from pathlib import Path
 import random
 import sys
 
-from PySide6.QtCore import QElapsedTimer, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QElapsedTimer, QEvent, QMetaObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Slot
 from PySide6.QtGui import (
     QActionGroup,
     QColor,
@@ -19,17 +19,26 @@ from PySide6.QtGui import (
     QFontMetrics,
     QGuiApplication,
     QIcon,
-    QImage,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
+    QScreen,
 )
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
 from .appearance import AppearancePanel, apply_win_frosted_backdrop
-from .config import OPACITY_MAX, OPACITY_MIN, SCALE_MAX, SCALE_MIN, load_settings, save_settings
+from .config import (
+    OPACITY_MAX,
+    OPACITY_MIN,
+    SCALE_MAX,
+    SCALE_MIN,
+    VALID_FULLSCREEN_MODES,
+    VALID_PERCH_MODES,
+    load_settings,
+    save_settings,
+)
 from .effects import (
     TimeRainSystem,
     TimeSandSystem,
@@ -40,30 +49,49 @@ from .effects import (
     draw_watch_ripple,
     solar_shadow_profile,
 )
+from .journal import FocusJournal
+from .lines import (
+    LINES,
+    LINES_DROP,
+    LINES_FOCUS_DONE,
+    LINES_PAT,
+    LINES_PERCH_TASKBAR,
+    LINES_PERCH_WINDOW,
+    LINES_SEDENTARY,
+    LINES_UNLOCK_WAKE,
+    LINES_WAKE,
+    format_chime_line,
+    greeting_pool_for_hour,
+)
 from .paths import ASSETS_DIR
-from .sprites import all_sprites, load_optional_sprite
+from .pose import POSE_FADE_MS, STRETCH_MS, YAWN_MS, PoseController, in_span as _in_span
+from .sprites import all_sprites
+from .win_hooks import (
+    WM_WTSSESSION_CHANGE,
+    WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK,
+    WinEventWatcher,
+    get_autostart_enabled,
+    get_perch_window_target,
+    is_fullscreen_active,
+    register_session_notification,
+    set_autostart_enabled,
+    system_idle_seconds,
+    unregister_session_notification,
+)
 
 DRAG_THRESHOLD = 8
+EDGE_SNAP_PX = 18
 BLINK_DURATION_MS = 145
 REACTION_MS = 1280
 LANDING_MS = 420
 SWITCH_POP_MS = 220
-POSE_FADE_MS = 125
-YAWN_MS = 780
-STRETCH_MS = 650
 WAKE_GLOW_MS = 460
 CHIME_RIPPLE_MS = 1150
 EAR_TWITCH_MS = 420
 BUBBLE_DURATION_MS = 3500
 BUBBLE_FADE_IN_MS = 150
 BUBBLE_FADE_OUT_MS = 260
-
-_POSE_FALLBACK = {
-    "blush": "happy",
-    "focus": "idle",
-    "yawn": "sleep",
-    "stretch": "happy",
-}
 
 DEEP_IDLE_AFTER_MS = 12000
 GAZE_SAMPLE_MS = 260
@@ -72,66 +100,6 @@ DROP_LINE_COOLDOWN_MS = 15000
 SEDENTARY_LIMIT_SEC = 50 * 60
 SEDENTARY_BREAK_SEC = 180
 NIGHT_AUTO_SLEEP_MS = 15 * 60 * 1000
-
-# 保留 LINES 常量名兼容外部引用
-LINES = (
-    "你回来了。那就多停留一刻吧。",
-    "听见了吗？雨停在伞沿上。",
-    "这只怀表不走了。我还是会记得今天。",
-    "忙完这一页，就给自己留一点时间吧。",
-    "万物皆有定时，而我只是见证。",
-    "我也在这里。慢慢来。",
-    "时间不会倒流，但这一秒可以慢一点。",
-    "别怕走神……连怀表都在休息。",
-)
-
-LINES_MORNING = (
-    "早安。今天的时间线，看起来很安静。",
-    "晨光落下来了。不急，先醒一醒神吧。",
-    "新的一页开始了，我在这里看着。",
-)
-
-LINES_AFTERNOON = (
-    "午后的光影走得很慢，顺便歇一口气吧。",
-    "忙完这一页，就给自己留一点时间吧。",
-    "伞下很凉快，要不要停下来喝口水？",
-)
-
-LINES_EVENING = (
-    "天色暗下来了。今天也辛苦你了。",
-    "傍晚的空气里，总有一点旧时光的味道。",
-    "我也在这里。慢慢来。",
-)
-
-LINES_LATE_NIGHT = (
-    "指针停了，但夜已经深了……早些休息吧。",
-    "这么晚还亮着屏幕吗？我陪你再待一会儿就好。",
-    "深夜的时间流得很轻，别把自己累坏了。",
-)
-
-LINES_WAKE = (
-    "唔……现在是哪一刻？",
-    "嗯？我好像听见怀表响了一声……",
-    "……醒了。刚才那段空白，很安静。",
-)
-
-LINES_PAT = (
-    "……耳尖有点痒。不过，可以再停一会儿。",
-    "这种温度，在别的时间线里很少见。",
-    "嗯……被你这样摸着，时间好像真的慢了一点。",
-    "伞先靠着吧，这一刻不需要遮雨。",
-)
-
-LINES_DROP = (
-    "站稳了。……下次轻一点就好。",
-    "换到这边看桌面了吗？视野还不错。",
-    "嗯，落在这个角落刚刚好。",
-)
-
-LINES_SEDENTARY = (
-    "你已经连续忙了快一小时……站起来看看远处，让眼睛歇一会儿吧。",
-    "时间偷偷溜过五十分钟了。起身活动一下肩膀吧，我帮你守着屏幕。",
-)
 
 # 预分配点击星光 (x_ratio, y_ratio, delay_ms, color, is_heart)
 _GLINT_SPECS = (
@@ -161,45 +129,25 @@ QMenu::separator { height: 1px; background: #494359; margin: 4px 7px; }
 """
 
 
-class _LASTINPUTINFO(ctypes.Structure):
-    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
-
-
-def _system_idle_seconds() -> float:
-    """纯离线查询 Windows 上次键鼠输入距今秒数。"""
-    if sys.platform != "win32":
-        return 0.0
-    try:
-        user32 = ctypes.WinDLL("user32")
-        kernel32 = ctypes.WinDLL("kernel32")
-        info = _LASTINPUTINFO()
-        info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
-        if not user32.GetLastInputInfo(ctypes.byref(info)):
-            return 0.0
-        tick = kernel32.GetTickCount()
-        elapsed_ms = (tick - info.dwTime) & 0xFFFFFFFF
-        return elapsed_ms / 1000.0
-    except Exception:
-        return 0.0
-
-
-def _format_chime_line(hour: int) -> str:
-    label = f"{hour:02d}:00"
-    if 6 <= hour < 11:
-        return f"{label} 了。晨光往前走了一格，不急，慢慢来。"
-    if 11 <= hour < 14:
-        return f"{label} 了。午间记得好好吃饭，别让怀表替你饿着。"
-    if 14 <= hour < 18:
-        return f"{label} 了。下午的时间走得轻，顺便喝口水吧。"
-    if 18 <= hour < 22:
-        return f"{label} 了。这一小时已经收进时光里，辛苦了。"
-    return f"{label} 了。夜色沉下来了……记得早些休息。"
+if sys.platform == "win32":
+    class _WIN_MSG(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("message", wintypes.UINT),
+            ("wParam", wintypes.WPARAM),
+            ("lParam", wintypes.LPARAM),
+            ("time", wintypes.DWORD),
+            ("pt", wintypes.POINT),
+        ]
 
 
 class PetWindow(QWidget):
     def __init__(self, wake_message_id: int | None = None) -> None:
         super().__init__()
         self._wake_message_id = wake_message_id
+        self._is_win_desktop = (
+            sys.platform == "win32" and QGuiApplication.platformName().lower() == "windows"
+        )
         self.settings = load_settings()
         self.scale = float(self.settings["scale"])
         self.current_state = "sleep" if self.settings["state"] == "sleep" else "idle"
@@ -208,12 +156,25 @@ class PetWindow(QWidget):
         self._sprite_cache_key: tuple[int, int, float] | None = None
         self._shadow_pixmap: QPixmap | None = None
         self._shadow_cache_key: tuple[int, float, str] | None = None
-        self._fade_buffer: QImage | None = None
-        self._missing_poses: set[tuple[str, str]] = set()
 
-        # 程序化微特效系统（固定槽位，零 Qt 对象）
+        # 程序化微特效、姿态状态机与「瞬光手札」（均零 QObject）
         self._sand = TimeSandSystem()
         self._rain = TimeRainSystem()
+        self._pose = PoseController()
+        self._journal = FocusJournal()
+
+        # Windows 原生事件感知状态（锁屏入眠、全屏避让、窗口栖居）
+        self._closing = False
+        self._suspending_win_hooks = False
+        self._wts_hwnd = 0
+        self._slept_by_lock = False
+        self._in_fullscreen = False
+        self._hidden_by_fullscreen = False
+        self._perched_hwnd = 0
+        self._home_pos: QPoint | None = None
+        self._win_event_pending = False
+        self._win_watcher = WinEventWatcher(self._on_win_event_raw)
+        self._tracked_screens: list[QScreen] = []
 
         # 拖拽与二阶阻尼弹簧物理状态（纯浮点，零 Qt 对象）
         self._drag_offset: QPoint | None = None
@@ -227,18 +188,13 @@ class PetWindow(QWidget):
         self._last_drag_x = 0
         self._last_tick_ms = 0
 
-        # 动作时间锚点与 125ms 姿态交叉淡化状态（纯数值，零 Qt 对象）
+        # 动作时间锚点
         self._reaction_start = -REACTION_MS
         self._reaction_is_pat = False
         self._landing_start = -LANDING_MS
         self._wake_start = -WAKE_GLOW_MS
-        self._yawn_start = -YAWN_MS
-        self._stretch_start = -STRETCH_MS
         self._chime_start = -CHIME_RIPPLE_MS
         self._switch_start = -SWITCH_POP_MS
-        self._last_pose: str | None = None
-        self._prev_pose: str | None = None
-        self._fade_start = -POSE_FADE_MS
         self._last_activity_ms = 0
         self._last_pat_ms = -PAT_COOLDOWN_MS
         self._last_drop_line_ms = -DROP_LINE_COOLDOWN_MS
@@ -305,6 +261,7 @@ class PetWindow(QWidget):
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.settings["always_on_top"])
         self.setWindowFlag(Qt.WindowTransparentForInput, self.settings["click_through"])
         self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setMouseTracking(True)
         self.setWindowTitle("时寂")
         self.setWindowOpacity(float(self.settings["opacity"]))
@@ -327,21 +284,60 @@ class PetWindow(QWidget):
 
     def _connect_screen_signals(self) -> None:
         app = QGuiApplication.instance()
-        if app is not None:
-            app.screenRemoved.connect(self._on_screen_changed)
-            app.primaryScreenChanged.connect(self._on_screen_changed)
+        if app is None:
+            return
+        app.screenAdded.connect(self._on_screen_added)
+        app.screenRemoved.connect(self._on_screen_removed)
+        app.primaryScreenChanged.connect(self._on_screen_changed)
+        for screen in app.screens():
+            self._watch_screen(screen)
+
+    def _watch_screen(self, screen: QScreen | None) -> None:
+        if screen is None or screen in self._tracked_screens:
+            return
+        screen.availableGeometryChanged.connect(self._on_screen_changed)
+        self._tracked_screens.append(screen)
+
+    def _on_screen_added(self, screen: QScreen) -> None:
+        self._watch_screen(screen)
+        self._on_screen_changed()
+
+    def _on_screen_removed(self, screen: QScreen) -> None:
+        if screen in self._tracked_screens:
+            self._tracked_screens.remove(screen)
+        try:
+            screen.availableGeometryChanged.disconnect(self._on_screen_changed)
+        except (RuntimeError, TypeError):
+            pass
+        self._on_screen_changed()
 
     def _disconnect_screen_signals(self) -> None:
         app = QGuiApplication.instance()
         if app is not None:
-            for sig in (app.screenRemoved, app.primaryScreenChanged):
+            for sig, slot in (
+                (app.screenAdded, self._on_screen_added),
+                (app.screenRemoved, self._on_screen_removed),
+                (app.primaryScreenChanged, self._on_screen_changed),
+            ):
                 try:
-                    sig.disconnect(self._on_screen_changed)
+                    sig.disconnect(slot)
                 except (RuntimeError, TypeError):
                     pass
+        for screen in self._tracked_screens:
+            try:
+                screen.availableGeometryChanged.disconnect(self._on_screen_changed)
+            except (RuntimeError, TypeError):
+                pass
+        self._tracked_screens.clear()
 
     def _on_screen_changed(self, *_args) -> None:
-        self._clamp_to_screen()
+        mode = self.settings["perch_mode"]
+        if mode == "taskbar":
+            self._snap_to_taskbar(persist=False)
+        elif mode == "window":
+            self._sync_window_perch(announce=False)
+        else:
+            self._clamp_to_screen()
         self._sync_appearance_panel()
         self._sync_animation()
 
@@ -395,6 +391,7 @@ class PetWindow(QWidget):
             active_fps_cap=self._active_fps_cap(),
             focus_remaining_sec=self._focus_remaining_sec(),
             focus_total_min=self._focus_total_min,
+            journal_summary=self._journal.summary(),
         )
 
     def _build_menu(self) -> None:
@@ -424,6 +421,23 @@ class PetWindow(QWidget):
 
         self._act_appearance = self.menu.addAction("外观与沙漏…", self._open_appearance_panel)
 
+        perch_menu = self.menu.addMenu("伞沿栖居")
+        perch_menu.setStyleSheet(MENU_STYLE)
+        perch_group = QActionGroup(perch_menu)
+        self._perch_actions = {}
+        for label, mode in (("自由移动", "free"), ("贴合任务栏", "taskbar"), ("跟随活动窗口", "window")):
+            action = perch_menu.addAction(label)
+            action.setCheckable(True)
+            perch_group.addAction(action)
+            action.setChecked(mode == self.settings["perch_mode"])
+            action.triggered.connect(lambda checked=False, selected=mode: self._set_perch_mode(selected))
+            self._perch_actions[mode] = action
+        perch_menu.addSeparator()
+        self._act_edge_snap = perch_menu.addAction("拖拽靠近边缘磁吸")
+        self._act_edge_snap.setCheckable(True)
+        self._act_edge_snap.setChecked(self.settings["edge_snap"])
+        self._act_edge_snap.toggled.connect(self._set_edge_snap)
+
         care_menu = self.menu.addMenu("陪伴与提醒")
         care_menu.setStyleSheet(MENU_STYLE)
         self._act_chime = care_menu.addAction("整点报刻微仪式")
@@ -440,6 +454,32 @@ class PetWindow(QWidget):
         self._act_night_sleep.setCheckable(True)
         self._act_night_sleep.setChecked(self.settings["night_auto_sleep"])
         self._act_night_sleep.toggled.connect(self._set_night_auto_sleep)
+
+        self._act_lock_sleep = care_menu.addAction("锁屏自动打盹")
+        self._act_lock_sleep.setCheckable(True)
+        self._act_lock_sleep.setChecked(self.settings["lock_auto_sleep"])
+        self._act_lock_sleep.toggled.connect(self._set_lock_auto_sleep)
+
+        care_menu.addSeparator()
+        fs_group = QActionGroup(care_menu)
+        self._fs_actions = {}
+        for label, mode in (
+            ("全屏避让：静默降耗", "quiet"),
+            ("全屏避让：临时隐身", "hide"),
+            ("全屏避让：关闭", "off"),
+        ):
+            action = care_menu.addAction(label)
+            action.setCheckable(True)
+            fs_group.addAction(action)
+            action.setChecked(mode == self.settings["fullscreen_mode"])
+            action.triggered.connect(lambda checked=False, selected=mode: self._set_fullscreen_mode(selected))
+            self._fs_actions[mode] = action
+
+        care_menu.addSeparator()
+        self._act_autostart = care_menu.addAction("开机自动陪伴")
+        self._act_autostart.setCheckable(True)
+        self._act_autostart.setChecked(get_autostart_enabled() if self._is_win_desktop else False)
+        self._act_autostart.toggled.connect(self._set_autostart)
 
         self._act_bubble = self.menu.addAction("点击显示台词")
         self._act_bubble.setCheckable(True)
@@ -474,6 +514,10 @@ class PetWindow(QWidget):
             self._act_appearance.setText(f"外观与沙漏（{scale_pct}% · {mins:02d}:{secs:02d}）")
         else:
             self._act_appearance.setText(f"外观与沙漏（{scale_pct}% · {op_pct}%）")
+        if self._is_win_desktop:
+            self._act_autostart.blockSignals(True)
+            self._act_autostart.setChecked(get_autostart_enabled())
+            self._act_autostart.blockSignals(False)
         apply_win_frosted_backdrop(self.menu, acrylic=False)
 
     def _open_appearance_panel(self) -> None:
@@ -492,15 +536,11 @@ class PetWindow(QWidget):
         self._sprite_cache_key = None
         self._shadow_pixmap = None
         self._shadow_cache_key = None
-        self._fade_buffer = None
-        self._missing_poses.clear()
+        self._pose.reset_fade(clear_missing=True)
         self.settings["art_style"] = style
         self._art_actions[style].setChecked(True)
         self._blink = False
         self._blink_until = 0
-        self._last_pose = None
-        self._prev_pose = None
-        self._fade_start = -POSE_FADE_MS
         self._next_blink = self._new_blink_time(now)
         self._switch_start = now if not self.settings["reduce_motion"] else -SWITCH_POP_MS
         self._last_activity_ms = now
@@ -531,9 +571,91 @@ class PetWindow(QWidget):
         self.settings["night_auto_sleep"] = enabled
         self._persist()
 
+    def _set_lock_auto_sleep(self, enabled: bool) -> None:
+        self.settings["lock_auto_sleep"] = enabled
+        if not enabled:
+            self._slept_by_lock = False
+        self._persist()
+
+    def _set_fullscreen_mode(self, mode: str) -> None:
+        if mode not in VALID_FULLSCREEN_MODES:
+            return
+        self.settings["fullscreen_mode"] = mode
+        self._fs_actions[mode].setChecked(True)
+        self._persist()
+        self._sync_win_hooks()
+        if mode == "off":
+            self._apply_fullscreen_state(False)
+        else:
+            self._refresh_fullscreen_state()
+
+    def _set_perch_mode(self, mode: str) -> None:
+        if mode not in VALID_PERCH_MODES:
+            return
+        changed = self.settings["perch_mode"] != mode
+        self.settings["perch_mode"] = mode
+        self._perch_actions[mode].setChecked(True)
+        self._perched_hwnd = 0
+        if mode == "window":
+            self._home_pos = self.pos()
+        elif mode == "taskbar":
+            self._snap_to_taskbar(persist=False)
+            if changed and self.settings["click_action"] == "bubble" and not self._in_fullscreen:
+                self._show_bubble(self._pick_line(LINES_PERCH_TASKBAR))
+        self._sync_win_hooks()
+        if mode == "window":
+            self._sync_window_perch(announce=changed)
+        self._persist()
+
+    def _set_edge_snap(self, enabled: bool) -> None:
+        self.settings["edge_snap"] = enabled
+        self._persist()
+
+    def _set_autostart(self, enabled: bool) -> None:
+        if not self._is_win_desktop:
+            return
+        ok = set_autostart_enabled(enabled)
+        if not ok:
+            self._act_autostart.blockSignals(True)
+            self._act_autostart.setChecked(get_autostart_enabled())
+            self._act_autostart.blockSignals(False)
+
+    def _settle_expired_focus(
+        self, now: int, now_dt: dt.datetime | None = None, *, notify: bool = True
+    ) -> bool:
+        """统一结算已到期的时间沙漏，防止在管家 tick 前停止/重开/退出时丢失已完成记录。"""
+        if self._focus_end_ms <= 0 or self._focus_remaining_sec(now) > 0:
+            return False
+        completed_min = max(1, self._focus_total_min)
+        self._focus_start_ms = 0
+        self._focus_end_ms = 0
+        self._focus_total_min = 0
+        self._journal.record_session(completed_min, now_dt or dt.datetime.now())
+        self._sync_appearance_panel()
+        self._update_tray_tooltip()
+        # 仅在当前可见、非全屏避让且非锁屏睡眠时播放完成动画，不破坏手动隐藏或锁屏入眠
+        if (
+            notify
+            and self.isVisible()
+            and not self._in_fullscreen
+            and not self._hidden_by_fullscreen
+            and not self._slept_by_lock
+        ):
+            self._wake_show()
+            self._chime_start = now
+            self._pose.trigger_stretch(now, not self.settings["reduce_motion"])
+            self._happy(is_pat=False)
+            self._show_bubble(self._pick_line(LINES_FOCUS_DONE))
+        elif self.isVisible():
+            # 全屏静默或静默结算时也要触发一次重绘，清掉脚底进度光环与悬停倒计时胶囊
+            self.update(self._animation_region())
+        self._sync_housekeeping()
+        return True
+
     def _start_focus_timer(self, minutes: int) -> None:
-        mins = max(1, min(180, int(minutes)))
         now = self._clock.elapsed()
+        self._settle_expired_focus(now)
+        mins = max(1, min(180, int(minutes)))
         self._focus_start_ms = now
         self._focus_end_ms = now + mins * 60 * 1000
         self._focus_total_min = mins
@@ -551,10 +673,13 @@ class PetWindow(QWidget):
     def _stop_focus_timer(self) -> None:
         if self._focus_end_ms <= 0:
             return
+        now = self._clock.elapsed()
+        if self._settle_expired_focus(now):
+            return
         self._focus_start_ms = 0
         self._focus_end_ms = 0
         self._focus_total_min = 0
-        self._last_activity_ms = self._clock.elapsed()
+        self._last_activity_ms = now
         self._sync_appearance_panel()
         self._sync_housekeeping()
         self._sync_animation()
@@ -586,11 +711,17 @@ class PetWindow(QWidget):
     def _apply_click_through(self, enabled: bool) -> None:
         visible = self.isVisible()
         pos = self.pos()
-        self.setWindowFlag(Qt.WindowTransparentForInput, enabled)
-        self.settings["click_through"] = enabled
-        self.move(pos)
-        if visible:
-            self.show()
+        self._suspending_win_hooks = True
+        try:
+            self._release_session_hook()
+            self.setWindowFlag(Qt.WindowTransparentForInput, enabled)
+            self.settings["click_through"] = enabled
+            self.move(pos)
+            if visible:
+                self.show()
+        finally:
+            self._suspending_win_hooks = False
+        self._sync_win_hooks()
         self._persist()
 
     def _set_reduce_motion(self, enabled: bool) -> None:
@@ -601,12 +732,7 @@ class PetWindow(QWidget):
         self._gaze_x = self._gaze_target_x = 0.0
         self._twitch_start = -EAR_TWITCH_MS
         self._switch_start = -SWITCH_POP_MS
-        self._yawn_start = -YAWN_MS
-        self._stretch_start = -STRETCH_MS
-        self._last_pose = None
-        self._prev_pose = None
-        self._fade_start = -POSE_FADE_MS
-        self._fade_buffer = None
+        self._pose.reset_all()
         self._chime_start = -CHIME_RIPPLE_MS
         self._sand.reset()
         self._rain.reset(now)
@@ -619,12 +745,20 @@ class PetWindow(QWidget):
     def _apply_always_on_top(self, on: bool) -> None:
         visible = self.isVisible()
         pos = self.pos()
-        self.setWindowFlag(Qt.WindowStaysOnTopHint, on)
-        self.settings["always_on_top"] = on
-        self.move(pos)
-        if visible:
-            self.show()
+        self._suspending_win_hooks = True
+        try:
+            self._release_session_hook()
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, on)
+            self.settings["always_on_top"] = on
+            self.move(pos)
+            if visible:
+                self.show()
+        finally:
+            self._suspending_win_hooks = False
+        self._sync_win_hooks()
         self._persist()
+
+    # ---------------- 屏幕定位、边缘磁吸与伞沿栖居 ----------------
 
     def _default_corner_pos(self) -> QPoint | None:
         screen = QGuiApplication.primaryScreen()
@@ -642,23 +776,267 @@ class PetWindow(QWidget):
             if corner is not None:
                 self.move(corner)
         self._clamp_to_screen()
+        self._home_pos = self.pos()
+        if self.settings["perch_mode"] == "taskbar":
+            self._snap_to_taskbar(persist=False)
 
     def _reset_position(self) -> None:
+        if self.settings["perch_mode"] == "window":
+            self.settings["perch_mode"] = "free"
+            self._perch_actions["free"].setChecked(True)
+            self._sync_win_hooks()
         corner = self._default_corner_pos()
         if corner is not None:
             self.move(corner)
         self._clamp_to_screen()
+        if self.settings["perch_mode"] == "taskbar":
+            self._snap_to_taskbar(persist=False)
+        self._home_pos = self.pos()
         self._last_activity_ms = self._clock.elapsed()
         self._persist()
 
-    def _clamp_to_screen(self) -> None:
-        screen = QGuiApplication.screenAt(self.frameGeometry().center()) or QGuiApplication.primaryScreen()
-        if screen is None:
+    def _current_screen(self) -> QScreen | None:
+        return QGuiApplication.screenAt(self.frameGeometry().center()) or QGuiApplication.primaryScreen()
+
+    def _clamp_to_screen(self, screen: QScreen | None = None) -> None:
+        target_screen = screen or self._current_screen()
+        if target_screen is None:
             return
-        area = screen.availableGeometry()
+        area = target_screen.availableGeometry()
         x = max(area.left(), min(self.x(), area.right() - self.width() + 1))
         y = max(area.top(), min(self.y(), area.bottom() - self.height() + 1))
         self.move(x, y)
+
+    def _apply_edge_snap(self, screen: QScreen | None = None) -> None:
+        """自由拖动松手时，靠近屏幕边沿或任务栏顶边（<= EDGE_SNAP_PX）轻柔磁吸贴合。"""
+        target_screen = screen or self._current_screen()
+        if target_screen is None:
+            return
+        area = target_screen.availableGeometry()
+        x, y = self.x(), self.y()
+        left_edge = area.left()
+        right_edge = area.right() - self.width() + 1
+        bottom_edge = area.bottom() - self.height() + 1
+        if abs(x - left_edge) <= EDGE_SNAP_PX:
+            x = left_edge
+        elif abs(x - right_edge) <= EDGE_SNAP_PX:
+            x = right_edge
+        if abs(y - bottom_edge) <= EDGE_SNAP_PX:
+            y = bottom_edge
+        if x != self.x() or y != self.y():
+            self.move(x, y)
+
+    def _compute_taskbar_perch_pos(self, screen: QScreen | None = None) -> QPoint | None:
+        """计算当前屏幕任务栏边沿的安全停靠坐标（自动隐藏任务栏安全回落至底边）。"""
+        target_screen = screen or self._current_screen()
+        if target_screen is None:
+            return None
+        full = target_screen.geometry()
+        area = target_screen.availableGeometry()
+        max_x = area.right() - self.width() + 1
+        max_y = area.bottom() - self.height() + 1
+        x = max(area.left(), min(self.x(), max_x))
+        y = max(area.top(), min(self.y(), max_y))
+
+        if full.bottom() - area.bottom() >= 8:
+            y = max_y
+        elif area.top() - full.top() >= 8:
+            y = area.top()
+        elif area.left() - full.left() >= 8:
+            x = area.left()
+        elif full.right() - area.right() >= 8:
+            x = max_x
+        else:
+            # 任务栏自动隐藏时默认贴合底边
+            y = max_y
+        return QPoint(x, y)
+
+    def _snap_to_taskbar(self, persist: bool = False, screen: QScreen | None = None) -> None:
+        pos = self._compute_taskbar_perch_pos(screen)
+        if pos is not None and pos != self.pos():
+            self.move(pos)
+        if persist:
+            self._persist()
+
+    @staticmethod
+    def _screen_for_device(device: str) -> QScreen | None:
+        target = device.strip().lower()
+        screens = QGuiApplication.screens()
+        if not target:
+            return screens[0] if len(screens) == 1 and not screens[0].name() else None
+        for scr in screens:
+            if scr.name().strip().lower() == target:
+                return scr
+        return None
+
+    def _compute_window_perch_pos(self, target: dict) -> QPoint | None:
+        """将 Win32 物理窗口边界按对应显示器 DPR 映射为 Qt 逻辑坐标，落在标题栏上沿偏右避开控制按钮。"""
+        scr = self._screen_for_device(target.get("device", ""))
+        if scr is None:
+            return None
+        l, t, r, _b = target["rect"]
+        ml, mt, _mr, _mb = target["monitor_rect"]
+        dpr = max(0.5, float(scr.devicePixelRatio() or 1.0))
+        sg = scr.geometry()
+        area = scr.availableGeometry()
+
+        qt_left = sg.left() + round((l - ml) / dpr)
+        qt_top = sg.top() + round((t - mt) / dpr)
+        qt_right = sg.left() + round((r - ml) / dpr)
+
+        foot_bottom = self._character_target_rect().bottom()
+        y = qt_top - foot_bottom
+        # 若窗口顶边距屏幕顶端空间不足以容纳时寂，安全回落而非裁切猫耳
+        if y < area.top():
+            return None
+        max_y = area.bottom() - self.height() + 1
+        y = min(y, max_y)
+
+        btn_guard = round(118 * self.scale)
+        preferred_x = qt_right - self.width() - btn_guard
+        min_win_x = qt_left + 12
+        max_win_x = max(min_win_x, qt_right - self.width() - 12)
+        x = max(min_win_x, min(preferred_x, max_win_x))
+        x = max(area.left(), min(x, area.right() - self.width() + 1))
+        return QPoint(x, y)
+
+    def _sync_window_perch(self, *, announce: bool = False) -> None:
+        if self.settings["perch_mode"] != "window" or self._dragged or self._in_fullscreen:
+            return
+        if not self._is_win_desktop or not self.isVisible():
+            return
+        own_hwnd = int(self.winId()) if self.winId() else 0
+        target = get_perch_window_target(own_hwnd)
+        pos = self._compute_window_perch_pos(target) if target is not None else None
+        if pos is not None and target is not None:
+            prev_hwnd = self._perched_hwnd
+            self._perched_hwnd = int(target["hwnd"])
+            if pos != self.pos():
+                self.move(pos)
+            if announce and prev_hwnd != self._perched_hwnd and self.settings["click_action"] == "bubble":
+                self._show_bubble(self._pick_line(LINES_PERCH_WINDOW))
+            return
+        # 无合适前台窗口（如桌面或最大化窗口）时回落到安全锚点
+        self._perched_hwnd = 0
+        fallback = self._compute_taskbar_perch_pos()
+        if fallback is not None and fallback != self.pos():
+            self.move(fallback)
+
+    # ---------------- Windows 原生事件、锁屏与全屏感知 ----------------
+
+    def _release_session_hook(self) -> None:
+        if self._wts_hwnd:
+            unregister_session_notification(self._wts_hwnd)
+            self._wts_hwnd = 0
+
+    @Slot()
+    def _sync_win_hooks(self) -> None:
+        if not self._is_win_desktop or self._closing or self._suspending_win_hooks:
+            return
+        hwnd = int(self.winId()) if self.winId() else 0
+        if hwnd and hwnd != self._wts_hwnd:
+            self._release_session_hook()
+            if register_session_notification(hwnd):
+                self._wts_hwnd = hwnd
+
+        need_watcher = (
+            (self.isVisible() or self._hidden_by_fullscreen)
+            and (self.settings["fullscreen_mode"] != "off" or self.settings["perch_mode"] == "window")
+        )
+        if need_watcher:
+            self._win_watcher.start(track_window_moves=(self.settings["perch_mode"] == "window"))
+        else:
+            self._win_watcher.stop()
+
+    def _teardown_win_hooks(self) -> None:
+        self._win_watcher.stop()
+        self._release_session_hook()
+
+    def _on_win_event_raw(self, _event_id: int, _hwnd: int) -> None:
+        if self._closing or self._win_event_pending:
+            return
+        self._win_event_pending = True
+        QMetaObject.invokeMethod(self, "_on_desktop_event", Qt.ConnectionType.QueuedConnection)
+
+    @Slot()
+    def _on_desktop_event(self) -> None:
+        self._win_event_pending = False
+        if self._closing:
+            return
+        self._refresh_fullscreen_state()
+        if self.settings["perch_mode"] == "window" and not self._in_fullscreen:
+            self._sync_window_perch(announce=False)
+
+    def _refresh_fullscreen_state(self) -> None:
+        if not self._is_win_desktop:
+            return
+        if self.settings["fullscreen_mode"] == "off":
+            self._apply_fullscreen_state(False)
+            return
+        own_hwnd = int(self.winId()) if self.winId() else 0
+        self._apply_fullscreen_state(is_fullscreen_active(own_hwnd))
+
+    def _apply_fullscreen_state(self, active: bool) -> None:
+        mode = self.settings["fullscreen_mode"]
+        effective = bool(active and mode != "off")
+        prev = self._in_fullscreen
+        self._in_fullscreen = effective
+
+        if mode == "hide":
+            if effective and self.isVisible() and not self._dragged:
+                self._hidden_by_fullscreen = True
+                self._clear_bubble()
+                self.hide()
+                return
+            if not effective and self._hidden_by_fullscreen:
+                self._hidden_by_fullscreen = False
+                self.show()
+                self._sync_animation()
+                self.update(self._animation_region())
+                return
+        elif self._hidden_by_fullscreen:
+            # 用户在隐藏期间切回 quiet/off 时立即恢复
+            self._hidden_by_fullscreen = False
+            self.show()
+
+        if effective != prev:
+            if effective and mode == "quiet":
+                self._clear_bubble()
+                self._sand.reset()
+            self._sync_animation()
+            if self.isVisible():
+                self.update(self._animation_region())
+
+    @Slot()
+    def _handle_session_lock(self) -> None:
+        if self._closing or not self.settings["lock_auto_sleep"]:
+            return
+        if self.current_state != "sleep":
+            self._slept_by_lock = True
+            self._sleep(quiet=True)
+
+    @Slot()
+    def _handle_session_unlock(self) -> None:
+        if self._closing:
+            return
+        now = self._clock.elapsed()
+        self._last_activity_ms = now
+        self._refresh_fullscreen_state()
+        if not self._slept_by_lock:
+            return
+        self._slept_by_lock = False
+        if not self.settings["lock_auto_sleep"] or self.current_state != "sleep":
+            return
+        if self.isVisible() and not self._hidden_by_fullscreen:
+            self._wake_show()
+            if self.settings["click_action"] == "bubble" and not self._in_fullscreen:
+                self._show_bubble(self._pick_line(LINES_UNLOCK_WAKE))
+        else:
+            # 若锁屏前用户已手动隐藏到托盘，仅静默恢复为待机态而不突然弹窗
+            self.current_state = "idle"
+            self._persist()
+
+    # ---------------- 持久化、缩放与后台管家 ----------------
 
     def _persist(self) -> None:
         self.settings["pos"] = [self.x(), self.y()]
@@ -674,7 +1052,7 @@ class PetWindow(QWidget):
         self._sprite_cache_key = None
         self._shadow_pixmap = None
         self._shadow_cache_key = None
-        self._fade_buffer = None
+        self._pose.clear_buffer()
 
     def _set_scale(self, factor: float, persist: bool = True) -> None:
         factor = round(max(SCALE_MIN, min(SCALE_MAX, float(factor))), 2)
@@ -687,7 +1065,10 @@ class PetWindow(QWidget):
         self.scale = factor
         self._resize_pet()
         self.move(center - self.width() // 2, bottom - self.height())
-        self._clamp_to_screen()
+        if self.settings["perch_mode"] == "taskbar":
+            self._snap_to_taskbar(persist=False)
+        else:
+            self._clamp_to_screen()
         self._sync_appearance_panel()
         if self._bubble_text:
             self._render_bubble()
@@ -697,66 +1078,72 @@ class PetWindow(QWidget):
         self.update()
 
     def _sync_housekeeping(self) -> None:
-        need = self.isVisible() or self._focus_end_ms > 0
+        if self._closing:
+            self._housekeeping.stop()
+            return
+        need = self.isVisible() or self._focus_end_ms > 0 or self._hidden_by_fullscreen
         if need and not self._housekeeping.isActive():
             self._housekeeping.start()
         elif not need and self._housekeeping.isActive():
             self._housekeeping.stop()
 
     def _housekeeping_tick(self) -> None:
+        if self._closing:
+            return
         now = self._clock.elapsed()
         now_dt = dt.datetime.now()
         self._current_hour = now_dt.hour
 
-        # 1. 时间沙漏专注计时检查
+        # 0. 全屏避让兜底检测与窗口栖居校准
+        self._refresh_fullscreen_state()
+        if self.settings["perch_mode"] == "window" and not self._in_fullscreen:
+            self._sync_window_perch(announce=False)
+
+        # 1. 时间沙漏专注计时检查 + 记入「瞬光手札」
         if self._focus_end_ms > 0:
             rem = self._focus_remaining_sec(now)
             if self._appearance_panel is not None and self._appearance_panel.isVisible():
                 self._appearance_panel.sync_focus(rem, self._focus_total_min)
-            if rem <= 0:
-                self._focus_start_ms = 0
-                self._focus_end_ms = 0
-                self._focus_total_min = 0
-                self._sync_appearance_panel()
-                self._update_tray_tooltip()
-                self._wake_show()
-                self._chime_start = now
-                if not self.settings["reduce_motion"]:
-                    self._stretch_start = now
-                self._happy(is_pat=False)
-                self._show_bubble("这一段专注的时光收束了。歇一口气，喝口水吧。")
-                self._sync_housekeeping()
+            if self._settle_expired_focus(now, now_dt):
                 return
             if rem % 5 == 0 or rem <= 10:
                 self._update_tray_tooltip()
-            if self.isVisible() and self.settings["reduce_motion"]:
+            if self.isVisible() and self.settings["reduce_motion"] and not self._in_fullscreen:
                 self.update(self._animation_region())
 
-        # 2. 整点报刻微仪式（不打断睡眠或拖动）
-        if (
-            self.settings["hourly_chime"]
-            and now_dt.hour != self._last_chime_hour
-        ):
+        # 2. 整点报刻微仪式（不打断睡眠、拖动或全屏沉浸）
+        if self.settings["hourly_chime"] and now_dt.hour != self._last_chime_hour:
             self._last_chime_hour = now_dt.hour
-            if self.isVisible() and self.current_state == "idle" and not self._dragged and now_dt.minute <= 1:
+            if (
+                self.isVisible()
+                and self.current_state == "idle"
+                and not self._dragged
+                and not self._in_fullscreen
+                and now_dt.minute <= 1
+            ):
                 self._chime_start = now
                 self._last_activity_ms = now
                 self._sync_animation()
                 if self.settings["click_action"] == "bubble":
-                    self._show_bubble(_format_chime_line(now_dt.hour))
+                    self._show_bubble(format_chime_line(now_dt.hour))
                 self.update(self._animation_region())
 
         # 3. 久坐轻关照（每 10 秒轮询一次 GetLastInputInfo，零常驻开销）
         self._sedentary_poll_count += 1
         if self.settings["sedentary_remind"] and self._sedentary_poll_count % 10 == 0:
-            idle_sec = _system_idle_seconds()
+            idle_sec = system_idle_seconds()
             if idle_sec >= SEDENTARY_BREAK_SEC:
                 self._active_streak_sec = 0
             else:
                 self._active_streak_sec += 10
                 if self._active_streak_sec >= SEDENTARY_LIMIT_SEC:
                     self._active_streak_sec = 0
-                    if self.isVisible() and not self._dragged and self.current_state != "sleep":
+                    if (
+                        self.isVisible()
+                        and not self._dragged
+                        and not self._in_fullscreen
+                        and self.current_state != "sleep"
+                    ):
                         self._chime_start = now
                         self._last_activity_ms = now
                         self._sync_animation()
@@ -776,14 +1163,30 @@ class PetWindow(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        if self._closing:
+            return
         now = self._clock.elapsed()
         self._last_tick_ms = now
         self._last_activity_ms = now
         self._next_blink = self._new_blink_time(now)
         self._next_twitch = self._new_twitch_time(now)
         self._rain.reset(now)
+        self._sync_win_hooks()
+        self._refresh_fullscreen_state()
+        if not self.isVisible():
+            return
         self._sync_housekeeping()
         self._sync_animation()
+
+    def event(self, event) -> bool:
+        if (
+            event.type() == QEvent.Type.WinIdChange
+            and self._is_win_desktop
+            and not self._closing
+            and not self._suspending_win_hooks
+        ):
+            QMetaObject.invokeMethod(self, "_sync_win_hooks", Qt.ConnectionType.QueuedConnection)
+        return super().event(event)
 
     def hideEvent(self, event) -> None:
         self._anim.stop()
@@ -791,23 +1194,25 @@ class PetWindow(QWidget):
         self._hovered = False
         self._cursor_local = None
         self._reset_drag()
-        self._last_pose = None
-        self._prev_pose = None
-        self._fade_start = -POSE_FADE_MS
-        self._fade_buffer = None
+        self._pose.reset_fade()
         self._clear_bubble()
         if self._appearance_panel is not None:
             self._appearance_panel.hide()
-        self._sync_housekeeping()
+        if not self._closing and not self._suspending_win_hooks:
+            self._sync_win_hooks()
+            self._sync_housekeeping()
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:
+        self._settle_expired_focus(self._clock.elapsed(), notify=False)
+        self._closing = True
         self._anim.stop()
         self._bubble_timer.stop()
         self._reaction_timer.stop()
         self._housekeeping.stop()
         if self._appearance_panel is not None:
             self._appearance_panel.hide()
+        self._teardown_win_hooks()
         self._disconnect_screen_signals()
         super().closeEvent(event)
 
@@ -827,23 +1232,37 @@ class PetWindow(QWidget):
             self.update(self._animation_region())
         super().leaveEvent(event)
 
+    @Slot()
     def _handle_external_wake(self) -> None:
+        if self._closing:
+            return
         if self.settings["click_through"]:
             self._act_pass.setChecked(False)
         self._wake_show()
 
     def nativeEvent(self, eventType, message):
-        if sys.platform == "win32" and self._wake_message_id and eventType == b"windows_generic_MSG":
+        if sys.platform == "win32" and eventType == b"windows_generic_MSG":
             try:
-                msg_ptr = int(message)
-                msg_id = ctypes.c_uint.from_address(msg_ptr + ctypes.sizeof(ctypes.c_void_p)).value
-                if msg_id == self._wake_message_id:
-                    # Defer outside WndProc so toggling window flags never destroys HWND re-entrantly.
-                    QTimer.singleShot(0, self._handle_external_wake)
+                msg = _WIN_MSG.from_address(int(message))
+                if self._wake_message_id and msg.message == self._wake_message_id:
+                    QMetaObject.invokeMethod(
+                        self, "_handle_external_wake", Qt.ConnectionType.QueuedConnection
+                    )
                     return True, 0
+                if msg.message == WM_WTSSESSION_CHANGE:
+                    if msg.wParam == WTS_SESSION_LOCK:
+                        QMetaObject.invokeMethod(
+                            self, "_handle_session_lock", Qt.ConnectionType.QueuedConnection
+                        )
+                    elif msg.wParam == WTS_SESSION_UNLOCK:
+                        QMetaObject.invokeMethod(
+                            self, "_handle_session_unlock", Qt.ConnectionType.QueuedConnection
+                        )
             except Exception:
                 pass
         return super().nativeEvent(eventType, message)
+
+    # ---------------- 动态帧率、物理步进与交互事件 ----------------
 
     @staticmethod
     def _new_blink_time(now: int) -> int:
@@ -864,13 +1283,9 @@ class PetWindow(QWidget):
     def _has_active_motion(self, now: int) -> bool:
         if self._dragged or self.current_state == "happy":
             return True
+        if self._pose.has_active_motion(now):
+            return True
         if _in_span(now, self._wake_start, WAKE_GLOW_MS):
-            return True
-        if _in_span(now, self._yawn_start, YAWN_MS):
-            return True
-        if _in_span(now, self._stretch_start, STRETCH_MS):
-            return True
-        if _in_span(now, self._fade_start, POSE_FADE_MS):
             return True
         if _in_span(now, self._chime_start, CHIME_RIPPLE_MS):
             return True
@@ -921,8 +1336,11 @@ class PetWindow(QWidget):
         idle_interval = max(16, int(1000.0 / min(60.0, hz)))
         return idle_interval, Qt.TimerType.PreciseTimer
 
+    def _is_fullscreen_quiet(self) -> bool:
+        return self._in_fullscreen and self.settings["fullscreen_mode"] == "quiet"
+
     def _sync_animation(self) -> None:
-        if not self.isVisible() or self.settings["reduce_motion"]:
+        if not self.isVisible() or self.settings["reduce_motion"] or self._is_fullscreen_quiet():
             self._anim.stop()
             return
         now = self._clock.elapsed()
@@ -1017,7 +1435,7 @@ class PetWindow(QWidget):
         return 0.04 <= rel_y <= 0.44 and 0.18 <= rel_x <= 0.82
 
     def _track_head_pat(self, local_pos: QPoint) -> None:
-        if self.current_state != "idle" or self._dragged:
+        if self.current_state != "idle" or self._dragged or self._is_fullscreen_quiet():
             self._pat_flips = 0
             self._pat_last_x = None
             return
@@ -1121,17 +1539,32 @@ class PetWindow(QWidget):
             self._last_activity_ms = now
             if not self.settings["reduce_motion"]:
                 self._sand.trigger_landing_burst()
+            if self.settings["perch_mode"] == "window":
+                # 手动拖离活动窗口时切回自由移动，避免与用户手势争抢位置
+                self.settings["perch_mode"] = "free"
+                self._perch_actions["free"].setChecked(True)
+                self._perched_hwnd = 0
+                self._sync_win_hooks()
             self._clamp_to_screen()
+            if self.settings["perch_mode"] == "taskbar":
+                self._snap_to_taskbar(persist=False)
+            elif self.settings["edge_snap"]:
+                self._apply_edge_snap()
+            self._home_pos = self.pos()
             self._persist()
+            self._refresh_fullscreen_state()
             if (
-                self.current_state == "idle"
+                self.isVisible()
+                and self.current_state == "idle"
                 and self.settings["click_action"] == "bubble"
+                and not self._in_fullscreen
                 and now - self._last_drop_line_ms >= DROP_LINE_COOLDOWN_MS
             ):
                 self._last_drop_line_ms = now
                 self._show_bubble(self._pick_line(LINES_DROP))
-            self._sync_animation()
-            self.update(self._animation_region())
+            if self.isVisible():
+                self._sync_animation()
+                self.update(self._animation_region())
         else:
             self._on_click()
         event.accept()
@@ -1140,6 +1573,8 @@ class PetWindow(QWidget):
         self.menu.popup(event.globalPos())
         event.accept()
 
+    # ---------------- 对话、状态切换与绘制 ----------------
+
     def _pick_line(self, pool: tuple[str, ...]) -> str:
         candidates = [line for line in pool if line not in self._recent_lines]
         choice = random.choice(candidates or list(pool))
@@ -1147,16 +1582,7 @@ class PetWindow(QWidget):
         return choice
 
     def _pick_greeting_line(self) -> str:
-        hour = self._current_hour
-        if 5 <= hour < 11:
-            time_pool = LINES_MORNING
-        elif 11 <= hour < 17:
-            time_pool = LINES_AFTERNOON
-        elif 17 <= hour < 23:
-            time_pool = LINES_EVENING
-        else:
-            time_pool = LINES_LATE_NIGHT
-        pool = time_pool if random.random() < 0.4 else LINES
+        pool = greeting_pool_for_hour(self._current_hour) if random.random() < 0.4 else LINES
         return self._pick_line(pool)
 
     def _on_click(self) -> None:
@@ -1189,6 +1615,7 @@ class PetWindow(QWidget):
         was_sleeping = self.current_state == "sleep"
         now = self._clock.elapsed()
         self._blink = False
+        self._slept_by_lock = False
         self._reaction_start = now
         self._reaction_is_pat = is_pat
         self._last_activity_ms = now
@@ -1213,17 +1640,20 @@ class PetWindow(QWidget):
         if self.current_state == "sleep":
             self._wake_show()
         else:
+            self._slept_by_lock = False
             self._sleep()
 
-    def _sleep(self) -> None:
+    def _sleep(self, *, quiet: bool = False) -> None:
         was_awake = self.current_state != "sleep"
         now = self._clock.elapsed()
         self._reaction_timer.stop()
         self._blink = False
         self._clear_bubble()
         self.current_state = "sleep"
-        self._yawn_start = now if (was_awake and not self.settings["reduce_motion"]) else -YAWN_MS
-        self._stretch_start = -STRETCH_MS
+        if was_awake and not quiet and not self.settings["reduce_motion"]:
+            self._pose.trigger_yawn(now, True)
+        else:
+            self._pose.clear_transitions()
         self._gaze_target_x = 0.0
         self._last_activity_ms = now
         self._sync_animation()
@@ -1231,16 +1661,30 @@ class PetWindow(QWidget):
         self.update(self._animation_region())
 
     def _wake_show(self) -> None:
+        if self._closing:
+            return
         was_sleeping = self.current_state == "sleep"
         now = self._clock.elapsed()
         self._reaction_timer.stop()
+        self._slept_by_lock = False
         self.current_state = "idle"
-        self._yawn_start = -YAWN_MS
         self._wake_start = now if was_sleeping else -WAKE_GLOW_MS
-        self._stretch_start = now if (was_sleeping and not self.settings["reduce_motion"]) else -STRETCH_MS
+        self._pose.trigger_stretch(now, was_sleeping and not self.settings["reduce_motion"])
         self._next_blink = self._new_blink_time(now)
         self._last_activity_ms = now
         self._blink = False
+        # 若当前正处于「全屏临时隐身」状态，静默刷新全屏标记且不闪现抢焦
+        if self._is_win_desktop and self.settings["fullscreen_mode"] == "hide":
+            own_hwnd = int(self.winId()) if self.winId() else 0
+            if own_hwnd and is_fullscreen_active(own_hwnd):
+                self._in_fullscreen = True
+                self._hidden_by_fullscreen = True
+                self._sync_win_hooks()
+                self._sync_housekeeping()
+                if was_sleeping:
+                    self._persist()
+                return
+        self._hidden_by_fullscreen = False
         self.show()
         self.raise_()
         self._sync_animation()
@@ -1253,7 +1697,10 @@ class PetWindow(QWidget):
             self._wake_show()
 
     def _quit(self) -> None:
+        self._settle_expired_focus(self._clock.elapsed(), notify=False)
+        self._closing = True
         self._persist()
+        self._teardown_win_hooks()
         self.tray.hide()
         QApplication.quit()
 
@@ -1274,71 +1721,59 @@ class PetWindow(QWidget):
         for letter in text:
             if line and metrics.horizontalAdvance(line + letter) > width:
                 lines.append(line)
-                line = ""
-            line += letter
+                line = letter
+            else:
+                line += letter
         if line:
             lines.append(line)
-        return lines or [""]
+        return lines[:3]
 
     def _render_bubble(self) -> None:
-        previous = self._bubble_rect
-        lines = self._wrap_text(self._bubble_text or "")
+        old_rect = QRect(self._bubble_rect)
+        if not self._bubble_text:
+            self._bubble_art = None
+            self._bubble_rect = QRect()
+            if not old_rect.isEmpty():
+                self.update(old_rect)
+            return
+        lines = self._wrap_text(self._bubble_text)
         metrics = QFontMetrics(self._bubble_font)
-        line_height = metrics.height() + 2
-        max_lines = max(2, (round(64 * self.scale) - 18) // line_height)
-        if len(lines) > max_lines:
-            lines = lines[:max_lines]
-            lines[-1] = metrics.elidedText(lines[-1] + "…", Qt.TextElideMode.ElideRight, self.width() - 32)
-        width = max(metrics.horizontalAdvance(line) for line in lines) + 28
-        height = 12 + line_height * len(lines)
+        line_h = metrics.height() + 2
+        pad_x, pad_y = 10, 7
+        text_w = max(metrics.horizontalAdvance(line) for line in lines)
+        box_w = min(self.width() - 12, text_w + pad_x * 2)
+        box_h = len(lines) * line_h + pad_y * 2
+        tail = 7
         dpr = min(self.devicePixelRatioF(), 3.0)
-        pad = 2
-        art = QPixmap(math.ceil((width + pad * 2) * dpr), math.ceil((height + 10 + pad * 2) * dpr))
-        art.setDevicePixelRatio(dpr)
-        art.fill(Qt.transparent)
-        painter = QPainter(art)
+        canvas = QPixmap(round((box_w + 2) * dpr), round((box_h + tail + 2) * dpr))
+        canvas.setDevicePixelRatio(dpr)
+        canvas.fill(Qt.transparent)
+        painter = QPainter(canvas)
         painter.setRenderHint(QPainter.Antialiasing)
-
-        tail = QPainterPath()
-        tail.moveTo(pad + width / 2 - 5, pad + height - 1)
-        tail.lineTo(pad + width / 2, pad + height + 6)
-        tail.lineTo(pad + width / 2 + 5, pad + height - 1)
-        tail.closeSubpath()
-        panel = QPainterPath()
-        panel.addRoundedRect(QRectF(pad + 1, pad + 1, width - 2, height - 1), 11, 11)
-        shape = panel.united(tail)
-
-        painter.save()
-        painter.translate(0, 1.5)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(36, 28, 54, 42))
-        painter.drawPath(shape)
-        painter.restore()
-
-        painter.setPen(QPen(QColor("#8e82ad"), 1.1))
-        painter.setBrush(QColor(250, 246, 255, 248))
-        painter.drawPath(shape)
-
         painter.setFont(self._bubble_font)
-        painter.setPen(QColor("#382e4a"))
-        for index, line in enumerate(lines):
-            painter.drawText(
-                QRect(pad + 5, pad + 6 + index * line_height, width - 10, line_height),
-                Qt.AlignCenter,
-                line,
-            )
+        box = QRectF(1, 1, box_w, box_h)
+        painter.setPen(QPen(QColor(216, 198, 246, 175), 1.25))
+        painter.setBrush(QColor(34, 30, 48, 224))
+        painter.drawRoundedRect(box, 10, 10)
+        cx = box.center().x()
+        painter.setPen(Qt.NoPen)
+        painter.drawPolygon(
+            QPolygonF([QPointF(cx - 5, box.bottom() - 1), QPointF(cx + 5, box.bottom() - 1), QPointF(cx, box.bottom() + tail)])
+        )
+        painter.setPen(QColor("#f8f2ff"))
+        y = box.top() + pad_y + metrics.ascent()
+        for line in lines:
+            painter.drawText(QPointF(box.left() + pad_x, y), line)
+            y += line_h
         painter.end()
-        self._bubble_art = art
-        self._bubble_rect = QRect((self.width() - (width + pad * 2)) // 2, 3, width + pad * 2, height + 10 + pad * 2)
-        self.update(previous.united(self._bubble_rect))
+        self._bubble_art = canvas
+        self._bubble_rect = QRect((self.width() - (box_w + 2)) // 2, 1, box_w + 2, box_h + tail + 2)
+        self.update(old_rect.united(self._bubble_rect) if not old_rect.isEmpty() else self._bubble_rect)
 
     def _clear_bubble(self) -> None:
         self._bubble_timer.stop()
-        if self._bubble_art is not None:
-            self.update(self._bubble_rect)
         self._bubble_text = None
-        self._bubble_art = None
-        self._bubble_rect = QRect()
+        self._render_bubble()
 
     def _bubble_opacity_and_lift(self, now: int) -> tuple[float, float]:
         if self.settings["reduce_motion"]:
@@ -1398,87 +1833,36 @@ class PetWindow(QWidget):
         painter.end()
 
     def _resolve_sprite_key(self, pose: str) -> str:
-        """解析实际可渲染的姿态键：扩展姿态按需惰性解码，缺帧/损坏按 (art_style, pose) 缓存失败并优雅回退核心姿态。"""
-        if pose in self.sprites:
-            return pose
-        style = self.settings["art_style"]
-        cache_key = (style, pose)
-        if cache_key not in self._missing_poses:
-            loaded = load_optional_sprite(style, pose)
-            if loaded is not None:
-                self.sprites[pose] = loaded
-                return pose
-            self._missing_poses.add(cache_key)
-        fallback = _POSE_FALLBACK.get(pose, "idle")
-        return fallback if fallback in self.sprites else "idle"
+        return self._pose.resolve_sprite_key(pose, self.settings["art_style"], self.sprites)
 
     def _resolve_pose(self, now: int, moving: bool) -> str:
-        """单一动作状态机：按优先级（拖拽 > 眨眼 > 摸头脸红/开心/伸懒腰 > 睡前哈欠/打盹 > 专注 > 待机）确定当前姿态。"""
-        if self._dragged:
-            return self._resolve_sprite_key("drag")
-        if self._blink and "blink" in self.sprites:
-            return "blink"
-        if self.current_state == "happy":
-            if self._reaction_is_pat:
-                return self._resolve_sprite_key("blush")
-            if moving and _in_span(now, self._stretch_start, STRETCH_MS):
-                return self._resolve_sprite_key("stretch")
-            return "happy"
-        if self.current_state == "sleep":
-            if moving and _in_span(now, self._yawn_start, YAWN_MS):
-                return self._resolve_sprite_key("yawn")
-            return "sleep"
-        if moving and _in_span(now, self._stretch_start, STRETCH_MS):
-            return self._resolve_sprite_key("stretch")
-        if self._focus_end_ms > 0:
-            return self._resolve_sprite_key("focus")
-        return "idle"
+        return self._pose.resolve_pose(
+            now=now,
+            moving=moving,
+            current_state=self.current_state,
+            dragged=self._dragged,
+            blink=self._blink,
+            reaction_is_pat=self._reaction_is_pat,
+            focus_active=(self._focus_end_ms > 0),
+            style=self.settings["art_style"],
+            sprites=self.sprites,
+        )
 
     def _update_pose_fade(self, now: int, moving: bool) -> str:
-        """更新当前姿态与 125ms 交叉淡化锚点（眨眼与拖拽进出保持即时切换不拖影）。"""
-        pose = self._resolve_pose(now, moving)
-        if self._last_pose is None:
-            self._last_pose = pose
-            self._prev_pose = None
-            self._fade_start = -POSE_FADE_MS
-            return pose
-        if pose != self._last_pose:
-            if (
-                moving
-                and not self._dragged
-                and pose not in ("blink", "drag")
-                and self._last_pose not in ("blink", "drag")
-                and self._last_pose in self.sprites
-            ):
-                self._prev_pose = self._last_pose
-                self._fade_start = now
-            else:
-                self._prev_pose = None
-                self._fade_start = -POSE_FADE_MS
-            self._last_pose = pose
-        elif self._prev_pose is not None and not _in_span(now, self._fade_start, POSE_FADE_MS):
-            self._prev_pose = None
-        return pose
-
-    def _blended_fade_image(self, prev_sprite: QPixmap, curr_sprite: QPixmap, alpha: float) -> QImage:
-        """在复用预乘透明缓冲中用 Source+opacity 精确线性插值两帧，保证重叠实心区域 100% 不透出桌面。"""
-        size = curr_sprite.size()
-        if self._fade_buffer is None or self._fade_buffer.size() != size:
-            self._fade_buffer = QImage(size, QImage.Format_ARGB32_Premultiplied)
-        self._fade_buffer.fill(0)
-        dst = QRectF(0.0, 0.0, float(size.width()), float(size.height()))
-        buf_painter = QPainter(self._fade_buffer)
-        buf_painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        buf_painter.setCompositionMode(QPainter.CompositionMode_Source)
-        buf_painter.setOpacity(1.0)
-        buf_painter.drawPixmap(dst, prev_sprite, QRectF(prev_sprite.rect()))
-        buf_painter.setOpacity(alpha)
-        buf_painter.drawPixmap(dst, curr_sprite, QRectF(curr_sprite.rect()))
-        buf_painter.end()
-        return self._fade_buffer
+        return self._pose.update_pose_fade(
+            now=now,
+            moving=moving,
+            current_state=self.current_state,
+            dragged=self._dragged,
+            blink=self._blink,
+            reaction_is_pat=self._reaction_is_pat,
+            focus_active=(self._focus_end_ms > 0),
+            style=self.settings["art_style"],
+            sprites=self.sprites,
+        )
 
     def _draw_character(self, painter: QPainter, now: int) -> None:
-        moving = not self.settings["reduce_motion"]
+        moving = not self.settings["reduce_motion"] and not self._is_fullscreen_quiet()
         state = self.current_state
         pose = self._update_pose_fade(now, moving)
 
@@ -1518,18 +1902,17 @@ class PetWindow(QWidget):
             )
             painter.restore()
 
-        # 3. 主立绘位图（支持 125ms 柔和交叉淡化，关闭矢量抗锯齿以减轻合成负载）
+        # 3. 主立绘位图（支持 125ms 预乘柔和交叉淡化，关闭矢量抗锯齿以减轻合成负载）
         pivot = QPointF(target.center().x() + 0.5, target.bottom() + 0.5)
         dst_rect = QRectF(target).translated(-pivot)
         painter.save()
         painter.translate(pivot + QPointF(dx * self.scale, dy * self.scale))
         painter.rotate(angle)
         painter.scale(1.0 - stretch * 0.58, 1.0 + stretch)
-        if moving and self._prev_pose is not None and self._prev_pose in self.sprites and _in_span(now, self._fade_start, POSE_FADE_MS):
-            t = (now - self._fade_start) / POSE_FADE_MS
-            alpha = 1.0 - (1.0 - t) ** 2
-            prev_sprite = self._sprite_at_size(self._prev_pose, target)
-            blended = self._blended_fade_image(prev_sprite, sprite, alpha)
+        alpha = self._pose.fade_alpha(now, moving, self.sprites)
+        if alpha is not None and self._pose.prev_pose is not None:
+            prev_sprite = self._sprite_at_size(self._pose.prev_pose, target)
+            blended = self._pose.blend_fade_image(prev_sprite, sprite, alpha)
             painter.drawImage(dst_rect, blended, QRectF(blended.rect()))
         else:
             painter.drawPixmap(dst_rect, sprite, QRectF(sprite.rect()))
@@ -1678,17 +2061,13 @@ def _draw_mini_heart(painter: QPainter, cx: float, cy: float, size: float) -> No
     path.moveTo(cx, cy + size * 0.65)
     path.cubicTo(cx - size * 1.15, cy + size * 0.05, cx - size * 0.95, cy - size * 0.85, cx, cy - size * 0.25)
     path.cubicTo(cx + size * 0.95, cy - size * 0.85, cx + size * 1.15, cy + size * 0.05, cx, cy + size * 0.65)
-    path.closeSubpath()
     painter.drawPath(path)
 
 
-def _in_span(now: int, start: int, duration: int) -> bool:
-    return 0 <= now - start < duration
-
-
-def _fit_keep_aspect(size: QSize, rect: QRect, breath: float = 1.0) -> QRect:
-    """Fit a sprite while preserving its aspect ratio."""
-    width, height = max(size.width(), 1), max(size.height(), 1)
-    factor = min(rect.width() / width, rect.height() / height) * breath
-    width, height = max(round(width * factor), 1), max(round(height * factor), 1)
-    return QRect(rect.x() + (rect.width() - width) // 2, rect.y() + (rect.height() - height) // 2, width, height)
+def _fit_keep_aspect(size: QSize, bounds: QRect) -> QRect:
+    if size.width() <= 0 or size.height() <= 0 or bounds.width() <= 0 or bounds.height() <= 0:
+        return QRect(bounds)
+    ratio = min(bounds.width() / size.width(), bounds.height() / size.height())
+    width = max(1, round(size.width() * ratio))
+    height = max(1, round(size.height() * ratio))
+    return QRect(bounds.left() + (bounds.width() - width) // 2, bounds.bottom() - height + 1, width, height)
